@@ -1,0 +1,522 @@
+"""파이프라인 오케스트레이터 - 전체 처리 흐름을 관리한다."""
+
+import logging
+import subprocess
+import tempfile
+from pathlib import Path
+from typing import Callable, List, Optional
+
+import torch
+
+from .alignment import (
+    cleanup_transcriptions,
+    filter_short_segments,
+    handle_overlapping_segments,
+    mark_overlapping_transcriptions,
+    merge_consecutive_segments,
+    merge_minor_speakers,
+    remove_hotword_hallucinations,
+    remove_repeated_segments,
+)
+from .config import PipelineConfig, TranscribedSegment, DiarizedSegment
+from .formatting import assign_speaker_names, format_transcript
+from .llm_correction import correct_with_llm
+from .postcorrection import (
+    apply_corrections,
+    build_correction_map,
+    build_enhanced_prompt,
+    generate_phonetic_corrections,
+)
+from .preprocessing import get_audio_duration, preprocess_audio
+
+logger = logging.getLogger(__name__)
+
+
+def resolve_device(device: str) -> str:
+    """디바이스 설정을 확인한다."""
+    if device == "auto":
+        if torch.cuda.is_available():
+            logger.info("CUDA GPU 감지됨: %s", torch.cuda.get_device_name(0))
+            return "cuda"
+        else:
+            logger.info("GPU 없음, CPU 모드로 실행")
+            return "cpu"
+    if device == "cuda" and not torch.cuda.is_available():
+        logger.warning("CUDA를 사용할 수 없습니다. CPU로 전환합니다.")
+        return "cpu"
+    return device
+
+
+class TranscriptionPipeline:
+    """회의 녹취록 전사 파이프라인."""
+
+    def __init__(self, config: PipelineConfig):
+        self.config = config
+        self.device = resolve_device(config.device)
+
+    def run(
+        self,
+        progress_callback: Optional[Callable[[str, float], None]] = None,
+    ) -> str:
+        """
+        전체 파이프라인을 실행한다.
+
+        Args:
+            progress_callback: 진행률 콜백 (stage_name, percentage 0.0-1.0)
+
+        Returns:
+            포맷팅된 트랜스크립트 문자열
+        """
+        tmp_dir = None
+        try:
+            tmp_dir = Path(tempfile.mkdtemp(prefix="record_to_script_"))
+
+            # 1. 전처리
+            self._report(progress_callback, "preprocessing", 0.0)
+            wav_path = preprocess_audio(self.config.audio_path, tmp_dir)
+            duration = get_audio_duration(wav_path)
+            self._report(progress_callback, "preprocessing", 1.0)
+            logger.info("오디오 길이: %.1f분", duration / 60)
+
+            # 2. 화자 분리
+            self._report(progress_callback, "diarization", 0.0)
+            diarized = self._run_diarization(wav_path, progress_callback)
+            self._report(progress_callback, "diarization", 1.0)
+
+            if not diarized:
+                logger.warning("화자 분리 결과가 없습니다.")
+                return "화자 분리 결과가 없습니다. 오디오 파일을 확인해주세요.\n"
+
+            # 3. 전사
+            self._report(progress_callback, "transcription", 0.0)
+            transcribed = self._run_transcription(
+                wav_path, diarized, progress_callback
+            )
+            self._report(progress_callback, "transcription", 1.0)
+
+            if not transcribed:
+                logger.warning("전사 결과가 없습니다.")
+                return "전사 결과가 없습니다. 오디오 파일을 확인해주세요.\n"
+
+            # 4. 후처리
+            self._report(progress_callback, "postprocessing", 0.0)
+            result = self._postprocess(transcribed)
+            self._report(progress_callback, "postprocessing", 1.0)
+
+            # 4.5. LLM 후교정
+            if self.config.enable_llm_correction:
+                self._report(progress_callback, "llm_correction", 0.0)
+                # 포맷팅 전에 화자 이름 미리 생성 (LLM에 전달용)
+                pre_speaker_names = assign_speaker_names(
+                    result, user_map=self.config.speaker_map
+                )
+                result = correct_with_llm(
+                    result,
+                    domain_terms=self.config.domain_terms,
+                    speaker_names=pre_speaker_names,
+                    language=self.config.language,
+                    progress_callback=progress_callback,
+                )
+                self._report(progress_callback, "llm_correction", 1.0)
+
+            # 5. 포맷팅
+            speaker_names = assign_speaker_names(
+                result, user_map=self.config.speaker_map
+            )
+            num_speakers = len(speaker_names)
+
+            output = format_transcript(
+                result,
+                output_format=self.config.output_format,
+                audio_filename=self.config.audio_path.name,
+                duration_sec=duration,
+                num_speakers=num_speakers,
+                model_name=self.config.whisper_model,
+                speaker_names=speaker_names,
+            )
+
+            # 6. 파일 출력
+            if self.config.output_path:
+                self.config.output_path.parent.mkdir(parents=True, exist_ok=True)
+                self.config.output_path.write_text(output, encoding="utf-8")
+                logger.info("결과 저장: %s", self.config.output_path)
+
+            self._report(progress_callback, "done", 1.0)
+            return output
+
+        finally:
+            # 임시 파일 정리
+            if tmp_dir and tmp_dir.exists():
+                import shutil
+
+                shutil.rmtree(tmp_dir, ignore_errors=True)
+                logger.debug("임시 디렉토리 정리: %s", tmp_dir)
+
+    def _run_diarization(self, wav_path, progress_callback):
+        """화자 분리를 수행하고 모델을 해제한다."""
+        from .diarization import Diarizer
+
+        diarizer = Diarizer(
+            hf_token=self.config.hf_token,
+            device=self.device,
+            clustering_threshold=self.config.clustering_threshold,
+        )
+
+        try:
+            segments = diarizer.diarize(
+                wav_path,
+                num_speakers=self.config.num_speakers,
+                min_speakers=self.config.min_speakers,
+                max_speakers=self.config.max_speakers,
+                progress_callback=progress_callback,
+            )
+        finally:
+            diarizer.release()
+
+        # 짧은 구간 필터링 + 겹침 처리
+        segments = filter_short_segments(
+            segments, self.config.min_segment_duration
+        )
+        segments = handle_overlapping_segments(segments)
+
+        # 소수 화자 병합 (과분리 방지)
+        segments = merge_minor_speakers(segments)
+
+        return segments
+
+    def _run_transcription(self, wav_path, diarized, progress_callback):
+        """전사를 수행하고 모델을 해제한다."""
+        from .transcription import Transcriber
+
+        try:
+            transcriber = Transcriber(
+                model_name=self.config.whisper_model,
+                device=self.device,
+            )
+        except RuntimeError as e:
+            if "CUDA out of memory" in str(e) or "out of memory" in str(e):
+                logger.warning("GPU 메모리 부족. CPU로 전환합니다.")
+                self.device = "cpu"
+                transcriber = Transcriber(
+                    model_name=self.config.whisper_model,
+                    device="cpu",
+                )
+            else:
+                raise
+
+        # 향상된 프롬프트 구축
+        enhanced_prompt = build_enhanced_prompt(
+            base_prompt=self.config.initial_prompt,
+            domain_terms=self.config.domain_terms,
+            language=self.config.language,
+        )
+        if enhanced_prompt:
+            logger.info("향상된 프롬프트: %s", enhanced_prompt[:100])
+
+        # 도메인 용어를 hotwords로 전달
+        hotwords = None
+        if self.config.domain_terms:
+            hotwords = " ".join(self.config.domain_terms)
+
+        try:
+            segments, low_conf_regions = transcriber.transcribe_full_audio(
+                wav_path,
+                diarized,
+                language=self.config.language,
+                initial_prompt=enhanced_prompt,
+                progress_callback=progress_callback,
+                word_confidence_threshold=self.config.word_confidence_threshold,
+                speaker_merge_gap=self.config.speaker_merge_gap,
+                log_prob_threshold=self.config.log_prob_threshold,
+                compression_ratio_threshold=self.config.compression_ratio_threshold,
+                uncertain_threshold=self.config.uncertain_threshold,
+                condition_on_previous_text=self.config.condition_on_previous_text,
+                hotwords=hotwords,
+            )
+
+            # 갭 감지 + 재전사
+            gaps = self._detect_gaps(segments, min_gap=10.0)
+            if gaps:
+                logger.info("큰 갭 %d개 감지됨, 재전사 시도", len(gaps))
+                recovered = self._retranscribe_gaps(
+                    transcriber, wav_path, diarized, gaps, enhanced_prompt,
+                )
+                if recovered:
+                    segments = self._merge_recovered(segments, recovered)
+                    logger.info("갭 복구 완료: %d개 구간 추가됨", len(recovered))
+
+            # 저신뢰 영역 기반 추가 갭 감지 + 재전사
+            if low_conf_regions:
+                filtered_gaps = self._detect_filtered_gaps(
+                    segments, low_conf_regions, min_gap=5.0,
+                )
+                if filtered_gaps:
+                    logger.info(
+                        "저신뢰 영역 갭 %d개 감지됨, 완화된 임계값으로 재전사",
+                        len(filtered_gaps),
+                    )
+                    recovered2 = self._retranscribe_gaps(
+                        transcriber, wav_path, diarized, filtered_gaps,
+                        enhanced_prompt, relaxed=True,
+                    )
+                    if recovered2:
+                        segments = self._merge_recovered(segments, recovered2)
+                        logger.info(
+                            "저신뢰 갭 복구 완료: %d개 구간 추가됨", len(recovered2),
+                        )
+        finally:
+            transcriber.release()
+
+        return segments
+
+    @staticmethod
+    def _detect_gaps(
+        segments: List[TranscribedSegment],
+        min_gap: float = 10.0,
+    ) -> List[tuple]:
+        """전사 결과에서 큰 타임스탬프 갭을 찾는다."""
+        if len(segments) < 2:
+            return []
+
+        sorted_segs = sorted(segments, key=lambda s: s.start)
+        gaps = []
+        for i in range(len(sorted_segs) - 1):
+            gap_start = sorted_segs[i].end
+            gap_end = sorted_segs[i + 1].start
+            gap_duration = gap_end - gap_start
+            if gap_duration >= min_gap:
+                gaps.append((gap_start, gap_end, gap_duration))
+                logger.info(
+                    "갭 감지: %.1f초 ~ %.1f초 (%.1f초 누락)",
+                    gap_start, gap_end, gap_duration,
+                )
+        return gaps
+
+    @staticmethod
+    def _detect_filtered_gaps(
+        segments: List[TranscribedSegment],
+        low_conf_regions: List[tuple],
+        min_gap: float = 5.0,
+    ) -> List[tuple]:
+        """저신뢰 단어가 필터링되어 생긴 갭을 감지한다."""
+        if not segments or not low_conf_regions:
+            return []
+
+        sorted_segs = sorted(segments, key=lambda s: s.start)
+        gaps = []
+
+        for i in range(len(sorted_segs) - 1):
+            gap_start = sorted_segs[i].end
+            gap_end = sorted_segs[i + 1].start
+            gap_duration = gap_end - gap_start
+
+            if gap_duration < min_gap:
+                continue
+
+            # 이 갭 영역에 저신뢰 단어가 있었는지 확인
+            low_conf_in_gap = any(
+                r[0] >= gap_start - 1.0 and r[1] <= gap_end + 1.0
+                for r in low_conf_regions
+            )
+            if low_conf_in_gap:
+                gaps.append((gap_start, gap_end, gap_duration))
+                logger.info(
+                    "저신뢰 갭 감지: %.1f초 ~ %.1f초 (%.1f초, 저신뢰 단어 존재)",
+                    gap_start, gap_end, gap_duration,
+                )
+
+        return gaps
+
+    def _retranscribe_gaps(self, transcriber, wav_path, diarized, gaps, prompt, relaxed=False):
+        """갭 구간의 오디오를 추출하여 재전사한다."""
+        from .preprocessing import _find_ffmpeg
+
+        all_recovered = []
+        ffmpeg_path = _find_ffmpeg()
+
+        for gap_start, gap_end, gap_duration in gaps:
+            # 전후 1초 마진 추가
+            extract_start = max(0, gap_start - 1.0)
+            extract_end = gap_end + 1.0
+
+            # FFmpeg로 갭 구간 오디오 추출
+            tmp_gap_path = wav_path.parent / f"gap_{int(gap_start)}_{int(gap_end)}.wav"
+            cmd = [
+                ffmpeg_path,
+                "-i", str(wav_path),
+                "-ss", str(extract_start),
+                "-to", str(extract_end),
+                "-ac", "1", "-ar", "16000",
+                "-y", str(tmp_gap_path),
+            ]
+            try:
+                subprocess.run(
+                    cmd, capture_output=True, check=True, timeout=30,
+                )
+            except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as e:
+                logger.warning("갭 오디오 추출 실패 (%.1f-%.1f): %s", gap_start, gap_end, e)
+                continue
+
+            if not tmp_gap_path.exists():
+                continue
+
+            # 해당 구간의 화자분리 데이터 필터링
+            gap_diarized = [
+                DiarizedSegment(
+                    start=max(0, s.start - extract_start),
+                    end=s.end - extract_start,
+                    speaker=s.speaker,
+                )
+                for s in diarized
+                if s.end > gap_start and s.start < gap_end
+            ]
+
+            if not gap_diarized:
+                # 화자분리 데이터 없어도 재전사 시도 (전후 문맥에서 화자 추론)
+                logger.info(
+                    "갭 구간에 화자분리 데이터 없음, fallback 전사: %.1f-%.1f",
+                    gap_start, gap_end,
+                )
+                # 전후 세그먼트에서 가장 가까운 화자를 추론
+                fallback_speaker = self._infer_gap_speaker(
+                    diarized, gap_start, gap_end
+                )
+                # 갭 전체를 단일 화자 구간으로 생성
+                gap_diarized = [
+                    DiarizedSegment(
+                        start=0.0,
+                        end=extract_end - extract_start,
+                        speaker=fallback_speaker,
+                    )
+                ]
+
+            # 재전사 (갭 구간은 VAD 비활성화, 저신뢰 갭은 완화된 임계값 사용)
+            wc_threshold = 0.01 if relaxed else self.config.word_confidence_threshold
+            try:
+                gap_segments, _ = transcriber.transcribe_full_audio(
+                    tmp_gap_path,
+                    gap_diarized,
+                    language=self.config.language,
+                    initial_prompt=prompt,
+                    word_confidence_threshold=wc_threshold,
+                    speaker_merge_gap=self.config.speaker_merge_gap,
+                    log_prob_threshold=self.config.log_prob_threshold,
+                    compression_ratio_threshold=self.config.compression_ratio_threshold,
+                    uncertain_threshold=self.config.uncertain_threshold,
+                    vad_filter=False,
+                    speaker_max_distance=60.0,
+                )
+            except Exception as e:
+                logger.warning("갭 재전사 실패 (%.1f-%.1f): %s", gap_start, gap_end, e)
+                tmp_gap_path.unlink(missing_ok=True)
+                continue
+
+            # 타임스탬프를 원본 기준으로 보정
+            for seg in gap_segments:
+                seg.start += extract_start
+                seg.end += extract_start
+
+            all_recovered.extend(gap_segments)
+            logger.info(
+                "갭 복구 (%.1f-%.1f): %d개 구간 전사됨",
+                gap_start, gap_end, len(gap_segments),
+            )
+            tmp_gap_path.unlink(missing_ok=True)
+
+        return all_recovered
+
+    @staticmethod
+    def _infer_gap_speaker(
+        diarized: List[DiarizedSegment],
+        gap_start: float,
+        gap_end: float,
+    ) -> str:
+        """갭 전후의 화자분리 데이터에서 가장 가까운 화자를 추론한다."""
+        if not diarized:
+            return "SPEAKER_UNKNOWN"
+
+        # 갭 직전 화자
+        before_speaker = None
+        min_dist_before = float("inf")
+        # 갭 직후 화자
+        after_speaker = None
+        min_dist_after = float("inf")
+
+        for seg in diarized:
+            # 갭 이전 구간: seg.end <= gap_start
+            if seg.end <= gap_start:
+                dist = gap_start - seg.end
+                if dist < min_dist_before:
+                    min_dist_before = dist
+                    before_speaker = seg.speaker
+            # 갭 이후 구간: seg.start >= gap_end
+            if seg.start >= gap_end:
+                dist = seg.start - gap_end
+                if dist < min_dist_after:
+                    min_dist_after = dist
+                    after_speaker = seg.speaker
+
+        # 가장 가까운 화자 반환 (직전 우선)
+        if before_speaker:
+            return before_speaker
+        if after_speaker:
+            return after_speaker
+        return "SPEAKER_UNKNOWN"
+
+    @staticmethod
+    def _merge_recovered(
+        original: List[TranscribedSegment],
+        recovered: List[TranscribedSegment],
+    ) -> List[TranscribedSegment]:
+        """원본 전사에 복구된 구간을 병합한다."""
+        merged = list(original) + list(recovered)
+        merged.sort(key=lambda s: s.start)
+        return merged
+
+    def _postprocess(
+        self, segments: List[TranscribedSegment]
+    ) -> List[TranscribedSegment]:
+        """후처리: 정리, 환각제거, 반복제거, 교정, 겹침 마킹, 병합."""
+        segments = cleanup_transcriptions(segments, language=self.config.language)
+
+        # hotwords 환각 필터: hotword가 단독 세그먼트로 반복 출현 시 제거
+        if self.config.domain_terms:
+            segments = remove_hotword_hallucinations(
+                segments, hotwords=self.config.domain_terms,
+            )
+
+        segments = remove_repeated_segments(segments)
+
+        # 도메인 용어 후교정 (사용자 규칙 + 공통 규칙)
+        correction_map = build_correction_map(
+            domain_terms=self.config.domain_terms,
+            user_rules=self.config.correction_rules,
+        )
+
+        # 음운 유사도 기반 자동 교정 규칙 생성
+        if self.config.domain_terms:
+            phonetic_rules = generate_phonetic_corrections(
+                domain_terms=self.config.domain_terms,
+                segments=segments,
+            )
+            if phonetic_rules:
+                # 사용자 규칙보다 낮은 우선순위로 추가
+                for k, v in phonetic_rules.items():
+                    if k not in correction_map:
+                        correction_map[k] = v
+
+        if correction_map:
+            segments = apply_corrections(segments, correction_map)
+
+        segments = mark_overlapping_transcriptions(segments)
+        segments = merge_consecutive_segments(
+            segments,
+            max_gap=self.config.merge_gap,
+            max_merged_duration=self.config.max_merged_duration,
+        )
+        return segments
+
+    @staticmethod
+    def _report(callback, stage, pct):
+        if callback:
+            callback(stage, pct)
