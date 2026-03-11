@@ -59,6 +59,7 @@ class StallWatchdog:
         self._stall_reported_for: Optional[str] = None
 
     def start(self):
+        self._last_progress_time = time.time()
         self._stop_event.clear()
         self._thread = threading.Thread(target=self._monitor, daemon=True)
         self._thread.start()
@@ -89,14 +90,16 @@ class StallWatchdog:
                 stage = self._current_stage
                 elapsed_since_progress = time.time() - self._last_progress_time
                 stall_key = f"{stage}_{self._last_progress}"
+                should_report = (
+                    stage
+                    and elapsed_since_progress > self._stall_timeout
+                    and self._stall_reported_for != stall_key
+                )
+                if should_report:
+                    self._stall_reported_for = stall_key
 
-            if (
-                stage
-                and elapsed_since_progress > self._stall_timeout
-                and self._stall_reported_for != stall_key
-            ):
+            if should_report:
                 diagnosis = self._diagnose_stall(stage, elapsed_since_progress)
-                self._stall_reported_for = stall_key
                 if self._on_stall:
                     self._on_stall(stage, diagnosis)
 

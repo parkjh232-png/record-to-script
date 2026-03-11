@@ -51,9 +51,8 @@ class PipelineConfig:
     # API 키 (런타임 입력 시 사용, 환경변수보다 우선)
     api_key: Optional[str] = None
     api_provider: Optional[str] = None  # "anthropic" or "openai"
-    # 파이프라인 타임아웃 (초)
-    step_timeout: float = 600.0  # 단계별 기본 타임아웃 10분
-    progress_stall_timeout: float = 120.0  # 진행률 멈춤 감지 2분
+    # 진행률 멈춤 감지 타임아웃 (초)
+    progress_stall_timeout: float = 120.0
 
 
 @dataclass

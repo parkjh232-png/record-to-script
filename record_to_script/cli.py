@@ -203,6 +203,12 @@ def _setup_api_key(args) -> tuple:
     if choice == "1":
         key = getpass.getpass("  Anthropic API Key (입력 시 표시되지 않음): ").strip()
         if key:
+            if not key.startswith("sk-ant-"):
+                print("  ⚠ Anthropic API 키는 보통 'sk-ant-'로 시작합니다. 키를 확인해주세요.")
+                retry = _prompt("그래도 이 키를 사용할까요? (Y/n)", "n")
+                if retry.lower() not in ("y", "yes"):
+                    print("  → LLM 교정 없이 진행")
+                    return False, None, None
             print("  ✓ Anthropic API 키 설정 완료")
             return True, key, "anthropic"
         else:
@@ -211,6 +217,12 @@ def _setup_api_key(args) -> tuple:
     elif choice == "2":
         key = getpass.getpass("  OpenAI API Key (입력 시 표시되지 않음): ").strip()
         if key:
+            if not key.startswith("sk-"):
+                print("  ⚠ OpenAI API 키는 보통 'sk-'로 시작합니다. 키를 확인해주세요.")
+                retry = _prompt("그래도 이 키를 사용할까요? (Y/n)", "n")
+                if retry.lower() not in ("y", "yes"):
+                    print("  → LLM 교정 없이 진행")
+                    return False, None, None
             print("  ✓ OpenAI API 키 설정 완료")
             return True, key, "openai"
         else:
