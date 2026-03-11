@@ -1,7 +1,9 @@
 """CLI 진입점 - 대화형 + argparse 기반 명령줄 인터페이스."""
 
 import argparse
+import getpass
 import logging
+import os
 import sys
 import time
 from pathlib import Path
@@ -170,12 +172,65 @@ def _prompt(question: str, default: str = "", options: list = None) -> str:
     return answer if answer else default
 
 
+def _setup_api_key(args) -> tuple:
+    """API 키를 확인/입력받아 (enable_llm, api_key, api_provider) 튜플을 반환한다.
+
+    우선순위:
+    1. --no-llm 플래그 → LLM 비활성화
+    2. 환경변수 ANTHROPIC_API_KEY / OPENAI_API_KEY → 자동 사용
+    3. 대화형 입력 → 사용자가 직접 키 입력 또는 스킵
+    """
+    if args.no_llm:
+        return False, None, None
+
+    # 환경변수 확인
+    if os.environ.get("ANTHROPIC_API_KEY"):
+        print("  ✓ ANTHROPIC_API_KEY 환경변수 감지 → LLM 교정 활성화")
+        return True, None, None  # 환경변수 사용
+    if os.environ.get("OPENAI_API_KEY"):
+        print("  ✓ OPENAI_API_KEY 환경변수 감지 → LLM 교정 활성화")
+        return True, None, None
+
+    # 대화형 입력
+    print("  LLM 후교정을 사용하면 전사 품질이 크게 향상됩니다.")
+    print("  지원 API: Anthropic Claude (권장) / OpenAI GPT")
+    print()
+    print("    1) Anthropic API 키 입력")
+    print("    2) OpenAI API 키 입력")
+    print("    3) LLM 없이 진행 (기본 전사만)")
+    choice = _prompt("선택", "3", ["1", "2", "3"])
+
+    if choice == "1":
+        key = getpass.getpass("  Anthropic API Key (입력 시 표시되지 않음): ").strip()
+        if key:
+            print("  ✓ Anthropic API 키 설정 완료")
+            return True, key, "anthropic"
+        else:
+            print("  → 키 미입력, LLM 교정 없이 진행")
+            return False, None, None
+    elif choice == "2":
+        key = getpass.getpass("  OpenAI API Key (입력 시 표시되지 않음): ").strip()
+        if key:
+            print("  ✓ OpenAI API 키 설정 완료")
+            return True, key, "openai"
+        else:
+            print("  → 키 미입력, LLM 교정 없이 진행")
+            return False, None, None
+    else:
+        print("  → LLM 교정 없이 진행")
+        return False, None, None
+
+
 def _interactive_setup(args) -> PipelineConfig:
     """대화형으로 설정을 수집한다."""
     print()
     print("=" * 50)
     print("  Record to Script - 회의 녹취록 변환")
     print("=" * 50)
+    print()
+
+    # 0. API 키 설정 (가장 먼저)
+    enable_llm, api_key, api_provider = _setup_api_key(args)
     print()
 
     # 1. 오디오 파일
@@ -266,6 +321,13 @@ def _interactive_setup(args) -> PipelineConfig:
         )
         out_input = _prompt(f"출력 파일 경로", str(default_output))
         output_path = Path(out_input)
+
+    # 자동 권한 처리: 디렉토리 생성
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+
+    # 자동 권한 처리: 기존 파일 덮어쓰기 알림 (차단하지 않음)
+    if output_path.exists():
+        print(f"  ⚠ 기존 파일 덮어쓰기: {output_path}")
     print(f"  → 출력: {output_path}")
     print()
 
@@ -282,12 +344,9 @@ def _interactive_setup(args) -> PipelineConfig:
             print(f"  → {k} = {v}")
     print()
 
-    # 확인
+    # 설정 요약 후 자동 진행
     print("-" * 50)
-    confirm = _prompt("위 설정으로 시작할까요? (Y/n)", "Y")
-    if confirm.lower() not in ("y", "yes", ""):
-        print("취소되었습니다.")
-        sys.exit(0)
+    print("  설정 완료. 자동으로 처리를 시작합니다...")
     print()
 
     return PipelineConfig(
@@ -307,8 +366,10 @@ def _interactive_setup(args) -> PipelineConfig:
         domain_terms=domain_terms if domain_terms else None,
         correction_rules=correction_rules if correction_rules else None,
         clustering_threshold=args.clustering_threshold,
-        enable_llm_correction=not args.no_llm,
+        enable_llm_correction=enable_llm,
         condition_on_previous_text=not args.no_context,
+        api_key=api_key,
+        api_provider=api_provider,
     )
 
 
@@ -347,6 +408,9 @@ def _direct_setup(args) -> PipelineConfig:
     speaker_map = _parse_speaker_map(args.speaker_map)
     domain_terms = _parse_domain_terms(args.domain_terms) if args.domain_terms else None
     correction_rules = _parse_speaker_map(args.correction_rules) if args.correction_rules else None
+
+    # 비대화형에서도 출력 디렉토리 자동 생성
+    output_path.parent.mkdir(parents=True, exist_ok=True)
 
     return PipelineConfig(
         audio_path=args.audio,
@@ -425,9 +489,28 @@ def main():
 
     start_time = time.time()
 
+    def _stall_handler(stage: str, diagnosis: str):
+        """막힘 감지 시 사용자에게 상태를 알린다."""
+        print(file=sys.stderr)
+        print("=" * 50, file=sys.stderr)
+        print("  ⚠ 진행 막힘 감지!", file=sys.stderr)
+        print("=" * 50, file=sys.stderr)
+        print(diagnosis, file=sys.stderr)
+        print(file=sys.stderr)
+        print("  처리는 계속 진행 중입니다. Ctrl+C로 중단할 수 있습니다.", file=sys.stderr)
+        print("  문제가 지속되면 다음을 확인해주세요:", file=sys.stderr)
+        print("    - 네트워크 연결 상태", file=sys.stderr)
+        print("    - GPU/CPU 사용률 (작업 관리자)", file=sys.stderr)
+        print("    - 디스크 여유 공간", file=sys.stderr)
+        print("=" * 50, file=sys.stderr)
+        print(file=sys.stderr)
+
     try:
         pipeline = TranscriptionPipeline(config)
-        result = pipeline.run(progress_callback=_progress_reporter)
+        result = pipeline.run(
+            progress_callback=_progress_reporter,
+            stall_callback=_stall_handler,
+        )
 
         elapsed = time.time() - start_time
         print(f"\n  처리 완료! ({_format_elapsed(elapsed)})", file=sys.stderr)
@@ -442,7 +525,30 @@ def main():
         if args.verbose:
             raise
         print(f"\n오류: {e}", file=sys.stderr)
+        print(file=sys.stderr)
+        print("  문제 해결 도움:", file=sys.stderr)
+        _print_error_help(e)
         sys.exit(1)
+
+
+def _print_error_help(error: Exception):
+    """오류 유형별 해결 가이드를 출력한다."""
+    msg = str(error).lower()
+    if "ffmpeg" in msg:
+        print("    → FFmpeg 설치: pip install imageio-ffmpeg", file=sys.stderr)
+    elif "hf_token" in msg or "huggingface" in msg or "token" in msg:
+        print("    → HuggingFace 토큰 설정: --hf-token 또는 HF_TOKEN 환경변수", file=sys.stderr)
+        print("    → 토큰 발급: https://huggingface.co/settings/tokens", file=sys.stderr)
+    elif "cuda" in msg or "out of memory" in msg:
+        print("    → GPU 메모리 부족: --device cpu 옵션으로 재시도", file=sys.stderr)
+        print("    → 또는 더 작은 모델 사용: --model small", file=sys.stderr)
+    elif "api" in msg or "key" in msg or "anthropic" in msg or "openai" in msg:
+        print("    → API 키 확인: ANTHROPIC_API_KEY 또는 OPENAI_API_KEY 환경변수", file=sys.stderr)
+        print("    → LLM 없이 실행: --no-llm 옵션", file=sys.stderr)
+    elif "permission" in msg or "access" in msg:
+        print("    → 파일 접근 권한을 확인해주세요", file=sys.stderr)
+    else:
+        print("    → -v 옵션으로 상세 로그를 확인하세요", file=sys.stderr)
 
 
 if __name__ == "__main__":

@@ -66,3 +66,6 @@ htmlcov/
 # Temp
 *.tmp
 tmp/
+
+# Claude Code
+.claude/

@@ -2,7 +2,10 @@
 
 import logging
 import subprocess
+import sys
 import tempfile
+import threading
+import time
 from pathlib import Path
 from typing import Callable, List, Optional
 
@@ -32,6 +35,113 @@ from .preprocessing import get_audio_duration, preprocess_audio
 logger = logging.getLogger(__name__)
 
 
+class StallWatchdog:
+    """파이프라인 단계별 진행 막힘을 감지하는 워치독.
+
+    각 단계의 진행률(progress)이 일정 시간 동안 변하지 않으면
+    막힘으로 판단하고 콜백을 호출한다.
+    """
+
+    def __init__(
+        self,
+        stall_timeout: float = 120.0,
+        on_stall: Optional[Callable[[str, str], None]] = None,
+    ):
+        self._stall_timeout = stall_timeout
+        self._on_stall = on_stall  # callback(stage, diagnosis)
+        self._current_stage: str = ""
+        self._last_progress: float = -1.0
+        self._last_progress_time: float = 0.0
+        self._stage_start_time: float = 0.0
+        self._lock = threading.Lock()
+        self._stop_event = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+        self._stall_reported_for: Optional[str] = None
+
+    def start(self):
+        self._stop_event.clear()
+        self._thread = threading.Thread(target=self._monitor, daemon=True)
+        self._thread.start()
+
+    def stop(self):
+        self._stop_event.set()
+        if self._thread:
+            self._thread.join(timeout=5)
+
+    def update(self, stage: str, progress: float):
+        with self._lock:
+            now = time.time()
+            if stage != self._current_stage:
+                self._current_stage = stage
+                self._stage_start_time = now
+                self._stall_reported_for = None
+            if progress != self._last_progress:
+                self._last_progress = progress
+                self._last_progress_time = now
+
+    def _monitor(self):
+        while not self._stop_event.is_set():
+            self._stop_event.wait(timeout=10)
+            if self._stop_event.is_set():
+                break
+
+            with self._lock:
+                stage = self._current_stage
+                elapsed_since_progress = time.time() - self._last_progress_time
+                stall_key = f"{stage}_{self._last_progress}"
+
+            if (
+                stage
+                and elapsed_since_progress > self._stall_timeout
+                and self._stall_reported_for != stall_key
+            ):
+                diagnosis = self._diagnose_stall(stage, elapsed_since_progress)
+                self._stall_reported_for = stall_key
+                if self._on_stall:
+                    self._on_stall(stage, diagnosis)
+
+    @staticmethod
+    def _diagnose_stall(stage: str, elapsed: float) -> str:
+        """막힘 원인을 분석하여 진단 메시지를 반환한다."""
+        diagnoses = {
+            "preprocessing": (
+                f"전처리 단계가 {elapsed:.0f}초 동안 멈춰 있습니다.\n"
+                "가능한 원인:\n"
+                "  - FFmpeg 변환이 매우 큰 파일을 처리 중일 수 있습니다\n"
+                "  - 오디오 파일이 손상되었을 수 있습니다\n"
+                "  - 디스크 공간이 부족할 수 있습니다"
+            ),
+            "diarization": (
+                f"화자 분리 단계가 {elapsed:.0f}초 동안 멈춰 있습니다.\n"
+                "가능한 원인:\n"
+                "  - pyannote 모델 다운로드가 진행 중일 수 있습니다 (최초 실행 시)\n"
+                "  - HuggingFace 토큰이 올바르지 않을 수 있습니다\n"
+                "  - GPU 메모리 부족으로 처리가 지연될 수 있습니다\n"
+                "  - 긴 오디오 파일의 경우 화자 분리에 시간이 오래 걸릴 수 있습니다"
+            ),
+            "transcription": (
+                f"전사 단계가 {elapsed:.0f}초 동안 멈춰 있습니다.\n"
+                "가능한 원인:\n"
+                "  - Whisper 모델 다운로드가 진행 중일 수 있습니다 (최초 실행 시)\n"
+                "  - GPU 메모리 부족으로 CPU 전환이 필요할 수 있습니다\n"
+                "  - 매우 긴 오디오 파일을 처리 중일 수 있습니다"
+            ),
+            "llm_correction": (
+                f"LLM 교정 단계가 {elapsed:.0f}초 동안 멈춰 있습니다.\n"
+                "가능한 원인:\n"
+                "  - API 호출이 타임아웃되었을 수 있습니다\n"
+                "  - API 키가 유효하지 않거나 할당량(quota)을 초과했을 수 있습니다\n"
+                "  - 네트워크 연결 문제가 있을 수 있습니다"
+            ),
+        }
+        # stage 이름에서 base stage 추출 (예: "diarization: segmentation" → "diarization")
+        base_stage = stage.split(":")[0].strip()
+        return diagnoses.get(
+            base_stage,
+            f"'{stage}' 단계가 {elapsed:.0f}초 동안 멈춰 있습니다. 시스템 리소스를 확인해주세요."
+        )
+
+
 def resolve_device(device: str) -> str:
     """디바이스 설정을 확인한다."""
     if device == "auto":
@@ -53,20 +163,40 @@ class TranscriptionPipeline:
     def __init__(self, config: PipelineConfig):
         self.config = config
         self.device = resolve_device(config.device)
+        self._watchdog: Optional[StallWatchdog] = None
 
     def run(
         self,
         progress_callback: Optional[Callable[[str, float], None]] = None,
+        stall_callback: Optional[Callable[[str, str], None]] = None,
     ) -> str:
         """
         전체 파이프라인을 실행한다.
 
         Args:
             progress_callback: 진행률 콜백 (stage_name, percentage 0.0-1.0)
+            stall_callback: 막힘 감지 콜백 (stage_name, diagnosis_message)
 
         Returns:
             포맷팅된 트랜스크립트 문자열
         """
+        # 워치독 시작
+        self._watchdog = StallWatchdog(
+            stall_timeout=self.config.progress_stall_timeout,
+            on_stall=stall_callback,
+        )
+        self._watchdog.start()
+
+        # 진행률 보고를 워치독과 연동
+        original_callback = progress_callback
+
+        def _tracked_progress(stage: str, pct: float):
+            self._watchdog.update(stage, pct)
+            if original_callback:
+                original_callback(stage, pct)
+
+        progress_callback = _tracked_progress
+
         tmp_dir = None
         try:
             tmp_dir = Path(tempfile.mkdtemp(prefix="record_to_script_"))
@@ -116,6 +246,8 @@ class TranscriptionPipeline:
                     speaker_names=pre_speaker_names,
                     language=self.config.language,
                     progress_callback=progress_callback,
+                    api_key=self.config.api_key,
+                    api_provider=self.config.api_provider,
                 )
                 self._report(progress_callback, "llm_correction", 1.0)
 
@@ -145,6 +277,9 @@ class TranscriptionPipeline:
             return output
 
         finally:
+            # 워치독 종료
+            if self._watchdog:
+                self._watchdog.stop()
             # 임시 파일 정리
             if tmp_dir and tmp_dir.exists():
                 import shutil

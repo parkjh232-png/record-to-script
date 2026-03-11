@@ -16,24 +16,46 @@ _CHUNK_SIZE = 30
 _OVERLAP = 3
 
 
-def _get_api_client():
-    """사용 가능한 LLM API 클라이언트를 반환한다. (anthropic 우선, openai 대안)"""
-    # 1) Anthropic Claude
-    api_key = os.environ.get("ANTHROPIC_API_KEY")
-    if api_key:
+def _get_api_client(api_key: str = None, api_provider: str = None):
+    """사용 가능한 LLM API 클라이언트를 반환한다. (anthropic 우선, openai 대안)
+
+    Args:
+        api_key: 런타임에 입력받은 API 키 (환경변수보다 우선)
+        api_provider: 런타임에 지정된 provider ("anthropic" 또는 "openai")
+    """
+    # 런타임 키가 있으면 우선 사용
+    if api_key and api_provider:
+        if api_provider == "anthropic":
+            try:
+                import anthropic
+                client = anthropic.Anthropic(api_key=api_key)
+                return ("anthropic", client)
+            except ImportError:
+                logger.warning("anthropic 패키지 미설치. pip install anthropic")
+        elif api_provider == "openai":
+            try:
+                import openai
+                client = openai.OpenAI(api_key=api_key)
+                return ("openai", client)
+            except ImportError:
+                logger.warning("openai 패키지 미설치. pip install openai")
+
+    # 1) Anthropic Claude (환경변수)
+    env_key = os.environ.get("ANTHROPIC_API_KEY")
+    if env_key:
         try:
             import anthropic
-            client = anthropic.Anthropic(api_key=api_key)
+            client = anthropic.Anthropic(api_key=env_key)
             return ("anthropic", client)
         except ImportError:
             logger.warning("anthropic 패키지 미설치. pip install anthropic")
 
-    # 2) OpenAI
-    api_key = os.environ.get("OPENAI_API_KEY")
-    if api_key:
+    # 2) OpenAI (환경변수)
+    env_key = os.environ.get("OPENAI_API_KEY")
+    if env_key:
         try:
             import openai
-            client = openai.OpenAI(api_key=api_key)
+            client = openai.OpenAI(api_key=env_key)
             return ("openai", client)
         except ImportError:
             logger.warning("openai 패키지 미설치. pip install openai")
@@ -197,13 +219,19 @@ def correct_with_llm(
     speaker_names: Optional[Dict[str, str]] = None,
     language: Optional[str] = None,
     progress_callback=None,
+    api_key: str = None,
+    api_provider: str = None,
 ) -> List[TranscribedSegment]:
     """
     LLM을 사용하여 전사 결과를 교정한다.
 
     API 키가 없으면 원본을 그대로 반환한다.
+
+    Args:
+        api_key: 런타임에 입력받은 API 키
+        api_provider: 런타임에 지정된 provider ("anthropic" 또는 "openai")
     """
-    provider, client = _get_api_client()
+    provider, client = _get_api_client(api_key=api_key, api_provider=api_provider)
     if client is None:
         logger.warning(
             "LLM API 키가 설정되지 않았습니다. 후교정을 건너뜁니다. "

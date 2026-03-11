@@ -2,7 +2,10 @@
 
 import logging
 import re
+import subprocess
+import tempfile
 import unicodedata
+import wave
 from collections import Counter
 from pathlib import Path
 from typing import Callable, List, Optional, Tuple
@@ -10,6 +13,9 @@ from typing import Callable, List, Optional, Tuple
 import torch
 
 from .config import DEFAULT_SAMPLE_RATE, DiarizedSegment, TranscribedSegment, WHISPER_MODEL_MAP
+
+# 긴 오디오 분할 기준 (초) - 30분
+_CHUNK_DURATION_SEC = 1800
 
 logger = logging.getLogger(__name__)
 
@@ -105,7 +111,242 @@ class Transcriber:
         if progress_callback:
             progress_callback("transcription", 0.0)
 
-        # 한국어 최적화 VAD 파라미터
+        # 오디오 길이 확인 - 긴 오디오는 청크로 분할
+        audio_duration = self._get_wav_duration(audio_path)
+        if audio_duration > _CHUNK_DURATION_SEC:
+            logger.info(
+                "긴 오디오 감지 (%.1f분) - %d초 단위로 분할 전사",
+                audio_duration / 60, _CHUNK_DURATION_SEC,
+            )
+            transcribed_words, low_conf_regions, detected_lang = self._transcribe_chunked(
+                audio_path=audio_path,
+                audio_duration=audio_duration,
+                language=language,
+                initial_prompt=initial_prompt,
+                condition_on_previous_text=condition_on_previous_text,
+                vad_filter=vad_filter,
+                log_prob_threshold=log_prob_threshold,
+                compression_ratio_threshold=compression_ratio_threshold,
+                word_confidence_threshold=word_confidence_threshold,
+                hotwords=hotwords,
+                progress_callback=progress_callback,
+            )
+        else:
+            transcribed_words, low_conf_regions, detected_lang = self._transcribe_single(
+                audio_path=audio_path,
+                language=language,
+                initial_prompt=initial_prompt,
+                condition_on_previous_text=condition_on_previous_text,
+                vad_filter=vad_filter,
+                log_prob_threshold=log_prob_threshold,
+                compression_ratio_threshold=compression_ratio_threshold,
+                word_confidence_threshold=word_confidence_threshold,
+                hotwords=hotwords,
+                progress_callback=progress_callback,
+            )
+
+        logger.info("전사 완료: %d개 단어", len(transcribed_words))
+
+        if not transcribed_words:
+            logger.warning("전사된 단어가 없습니다.")
+            return [], low_conf_regions
+
+        # 강제 정렬로 단어 타임스탬프 보정
+        transcribed_words = self._refine_timestamps(
+            audio_path, transcribed_words, detected_lang,
+        )
+
+        # 화자분리 구간과 전사 단어를 매핑
+        results = self._assign_speakers(
+            transcribed_words, segments, speaker_merge_gap,
+            uncertain_threshold=uncertain_threshold,
+            speaker_max_distance=speaker_max_distance,
+        )
+
+        if progress_callback:
+            progress_callback("transcription", 1.0)
+
+        logger.info("화자 매핑 완료: %d개 구간", len(results))
+        return results, low_conf_regions
+
+    @staticmethod
+    def _get_wav_duration(audio_path: Path) -> float:
+        """WAV 파일의 길이를 초 단위로 반환한다."""
+        try:
+            with wave.open(str(audio_path), "r") as wf:
+                return wf.getnframes() / wf.getframerate()
+        except Exception:
+            # WAV가 아닌 경우 0 반환 → 분할하지 않음
+            return 0.0
+
+    def _transcribe_single(
+        self,
+        audio_path: Path,
+        language: Optional[str],
+        initial_prompt: Optional[str],
+        condition_on_previous_text: bool,
+        vad_filter: bool,
+        log_prob_threshold: Optional[float],
+        compression_ratio_threshold: Optional[float],
+        word_confidence_threshold: float,
+        hotwords: Optional[str],
+        progress_callback: Optional[Callable] = None,
+    ) -> Tuple[List[dict], List[Tuple[float, float]], str]:
+        """단일 오디오 파일을 전사한다 (분할 없음).
+
+        Returns:
+            (단어 리스트, 저신뢰 영역 리스트, 감지된 언어 코드)
+        """
+        transcribe_kwargs = self._build_transcribe_kwargs(
+            language, initial_prompt, condition_on_previous_text,
+            vad_filter, log_prob_threshold, compression_ratio_threshold, hotwords,
+        )
+
+        whisper_segments, info = self.model.transcribe(
+            str(audio_path), **transcribe_kwargs,
+        )
+        detected_language = info.language
+        logger.info("감지된 언어: %s (확률: %.2f)", info.language, info.language_probability)
+
+        words, low_conf = self._collect_words(
+            whisper_segments, word_confidence_threshold, progress_callback,
+        )
+        return words, low_conf, detected_language
+
+    def _transcribe_chunked(
+        self,
+        audio_path: Path,
+        audio_duration: float,
+        language: Optional[str],
+        initial_prompt: Optional[str],
+        condition_on_previous_text: bool,
+        vad_filter: bool,
+        log_prob_threshold: Optional[float],
+        compression_ratio_threshold: Optional[float],
+        word_confidence_threshold: float,
+        hotwords: Optional[str],
+        progress_callback: Optional[Callable] = None,
+    ) -> Tuple[List[dict], List[Tuple[float, float]], str]:
+        """긴 오디오를 청크로 분할하여 전사한다.
+
+        Returns:
+            (단어 리스트, 저신뢰 영역 리스트, 감지된 언어 코드)
+        """
+        import shutil
+
+        # FFmpeg 경로 찾기
+        ffmpeg_path = shutil.which("ffmpeg")
+        if not ffmpeg_path:
+            try:
+                import imageio_ffmpeg
+                ffmpeg_path = imageio_ffmpeg.get_ffmpeg_exe()
+            except ImportError:
+                raise RuntimeError("FFmpeg를 찾을 수 없습니다.")
+
+        # 청크 분할
+        chunk_overlap = 5  # 5초 오버랩 (경계 단어 누락 방지)
+        chunk_starts = []
+        t = 0.0
+        while t < audio_duration:
+            chunk_starts.append(t)
+            t += _CHUNK_DURATION_SEC
+
+        num_chunks = len(chunk_starts)
+        logger.info("총 %d개 청크로 분할 (각 %.0f분, 오버랩 %ds)", num_chunks, _CHUNK_DURATION_SEC / 60, chunk_overlap)
+
+        all_words = []
+        all_low_conf = []
+        detected_language = language or "ko"
+        transcribe_kwargs = self._build_transcribe_kwargs(
+            language, initial_prompt, condition_on_previous_text,
+            vad_filter, log_prob_threshold, compression_ratio_threshold, hotwords,
+        )
+
+        tmpdir = tempfile.mkdtemp(prefix="rts_chunks_")
+
+        try:
+            for i, start_sec in enumerate(chunk_starts):
+                # 실제 청크 길이 (오버랩 포함)
+                end_sec = min(start_sec + _CHUNK_DURATION_SEC + chunk_overlap, audio_duration)
+                chunk_path = Path(tmpdir) / f"chunk_{i:03d}.wav"
+
+                # FFmpeg로 청크 추출
+                cmd = [
+                    ffmpeg_path, "-y",
+                    "-i", str(audio_path),
+                    "-ss", str(start_sec),
+                    "-to", str(end_sec),
+                    "-ac", "1", "-ar", "16000",
+                    "-sample_fmt", "s16",
+                    str(chunk_path),
+                ]
+                subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=120)
+
+                if not chunk_path.exists():
+                    logger.warning("청크 %d 생성 실패, 건너뜀", i)
+                    continue
+
+                logger.info(
+                    "청크 %d/%d 전사 중 (%.1f분 ~ %.1f분)",
+                    i + 1, num_chunks, start_sec / 60, end_sec / 60,
+                )
+
+                # 청크 전사
+                whisper_segments, info = self.model.transcribe(
+                    str(chunk_path), **transcribe_kwargs,
+                )
+
+                if i == 0:
+                    detected_language = info.language
+                    logger.info("감지된 언어: %s (확률: %.2f)", info.language, info.language_probability)
+
+                words, low_conf = self._collect_words(
+                    whisper_segments, word_confidence_threshold, progress_callback=None,
+                )
+
+                # 타임스탬프 오프셋 적용
+                for w in words:
+                    w["start"] += start_sec
+                    w["end"] += start_sec
+                for j in range(len(low_conf)):
+                    low_conf[j] = (low_conf[j][0] + start_sec, low_conf[j][1] + start_sec)
+
+                # 오버랩 영역의 중복 단어 제거
+                if i > 0 and all_words:
+                    overlap_boundary = start_sec + chunk_overlap
+                    # 새 청크에서 오버랩 구간 이전의 단어 제거
+                    words = [w for w in words if w["start"] >= start_sec + chunk_overlap / 2]
+
+                all_words.extend(words)
+                all_low_conf.extend(low_conf)
+
+                if progress_callback:
+                    progress_callback("transcription", (i + 1) / num_chunks * 0.8)
+
+                # 청크 파일 정리
+                chunk_path.unlink(missing_ok=True)
+
+        finally:
+            # 임시 디렉토리 정리
+            import shutil as _shutil
+            _shutil.rmtree(tmpdir, ignore_errors=True)
+
+        # 타임스탬프 기준으로 정렬
+        all_words.sort(key=lambda w: w["start"])
+
+        return all_words, all_low_conf, detected_language
+
+    def _build_transcribe_kwargs(
+        self,
+        language: Optional[str],
+        initial_prompt: Optional[str],
+        condition_on_previous_text: bool,
+        vad_filter: bool,
+        log_prob_threshold: Optional[float],
+        compression_ratio_threshold: Optional[float],
+        hotwords: Optional[str],
+    ) -> dict:
+        """faster-whisper transcribe 파라미터를 구축한다."""
         if vad_filter:
             vad_params = dict(
                 min_silence_duration_ms=300,
@@ -116,7 +357,7 @@ class Transcriber:
         else:
             vad_params = None
 
-        transcribe_kwargs = dict(
+        kwargs = dict(
             language=language,
             task="transcribe",
             initial_prompt=initial_prompt,
@@ -132,19 +373,19 @@ class Transcriber:
             prompt_reset_on_temperature=0.5,
         )
 
-        # hotwords: 도메인 용어를 전사 엔진에 직접 전달
         if hotwords:
-            transcribe_kwargs["hotwords"] = hotwords
+            kwargs["hotwords"] = hotwords
             logger.info("Hotwords 설정: %s", hotwords[:100])
 
-        whisper_segments, info = self.model.transcribe(
-            str(audio_path),
-            **transcribe_kwargs,
-        )
+        return kwargs
 
-        logger.info("감지된 언어: %s (확률: %.2f)", info.language, info.language_probability)
-
-        # 전사 결과를 리스트로 수집
+    def _collect_words(
+        self,
+        whisper_segments,
+        word_confidence_threshold: float,
+        progress_callback: Optional[Callable] = None,
+    ) -> Tuple[List[dict], List[Tuple[float, float]]]:
+        """whisper 세그먼트에서 단어를 수집한다."""
         transcribed_words = []
         low_conf_regions = []
         seg_list = list(whisper_segments)
@@ -174,30 +415,7 @@ class Transcriber:
         if low_conf_count > 0:
             logger.info("저신뢰 단어 %d개 제거됨 (threshold: %.2f)", low_conf_count, word_confidence_threshold)
 
-        logger.info("전사 완료: %d개 단어", len(transcribed_words))
-
-        if not transcribed_words:
-            logger.warning("전사된 단어가 없습니다.")
-            return [], low_conf_regions
-
-        # 강제 정렬로 단어 타임스탬프 보정
-        detected_lang = info.language if language is None else language
-        transcribed_words = self._refine_timestamps(
-            audio_path, transcribed_words, detected_lang,
-        )
-
-        # 화자분리 구간과 전사 단어를 매핑
-        results = self._assign_speakers(
-            transcribed_words, segments, speaker_merge_gap,
-            uncertain_threshold=uncertain_threshold,
-            speaker_max_distance=speaker_max_distance,
-        )
-
-        if progress_callback:
-            progress_callback("transcription", 1.0)
-
-        logger.info("화자 매핑 완료: %d개 구간", len(results))
-        return results, low_conf_regions
+        return transcribed_words, low_conf_regions
 
     def _refine_timestamps(
         self,
