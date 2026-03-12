@@ -67,5 +67,10 @@ htmlcov/
 *.tmp
 tmp/
 
+# API keys / secrets
+API key.txt
+*.key
+*.secret
+
 # Claude Code
 .claude/
