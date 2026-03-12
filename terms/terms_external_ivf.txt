@@ -1,0 +1,73 @@
+# 외부 미팅 - IVF/Select-O 파트너/고객
+# 사용: 분당차병원 등 IVF 관련 외부 미팅
+
+## 참여자
+# Tomocube
+박준형/팀장
+박재형/실무
+# 외부
+신태섭/연구원
+김지향/교수
+Daria/연구원
+
+## 용어
+# 제품
+Select-O, HT-X1
+
+# IVF/생식의학
+IVF, in vitro fertilization, 체외수정
+oocyte, 난자, 난모세포
+embryo, 배아
+배아 선별, 난자 선별
+fertilization, 수정
+blastocyst, 배반포
+zona pellucida, 투명대
+cumulus cell, 난구세포
+ICSI, intracytoplasmic sperm injection
+PGT, preimplantation genetic testing
+AMH, FSH
+cryopreservation, 동결보존
+vitrification, 유리화동결
+
+# 광학
+holotomography, HT
+refractive index, RI
+QPI, label-free
+non-invasive, 비침습
+
+# AI/분류
+classification, AI model
+deep learning, inference
+sensitivity, specificity
+
+# 규제
+CE marking, FDA, MFDS
+IVD, RUO
+clinical trial, 임상시험
+IRB
+
+# 기관
+Tomocube, 토모큐브
+분당차병원, CHA병원
+Avenue, KAIST, BMOL
+
+# 임상 워크플로우 (병원 미팅에서 자주)
+난임, infertility
+시술, procedure
+채취, retrieval, OPU, ovum pick-up
+이식, transfer, ET, embryo transfer
+임신율, pregnancy rate
+착상, implantation
+유산, miscarriage
+다태임신, multiple pregnancy
+과배란, ovarian hyperstimulation, OHSS
+프로토콜, protocol
+GnRH agonist, GnRH antagonist
+trigger, 트리거
+hCG
+환자 동의, informed consent
+데이터 수집, data collection
+IRB 승인, 윤리위원회
+
+## 회의 맥락
+Select-O IVF 난자 선별기 관련 외부 파트너/고객 미팅. 임상 협력, 연구 결과, 제품 적용 논의.

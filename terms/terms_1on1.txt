@@ -1,0 +1,37 @@
+# 1on1 미팅
+# 사용: 팀장-팀원 개별 면담
+# 참여자는 미팅 상대에 따라 수정하세요
+
+## 참여자
+박준형/팀장
+# 아래에서 해당 팀원만 남기고 나머지 주석 처리
+# 홍신형/팀원
+# 박재형/팀원
+# 황홍화/팀원
+# 이하나/팀원
+# Cathy Wang/팀원
+
+## 용어
+HT-X1, HT-X1 MAX, Select-O
+TomoAnalysis, TomoStudio
+holotomography, HT
+refractive index, RI
+Tomocube, 토모큐브
+이미징팀, BMOL, KAIST
+오가노이드, organoid
+IVF, 난자, 배아, oocyte
+
+# 면담/HR 용어
+OKR, KPI
+목표, 성과, 평가
+역량, competency
+온보딩, onboarding
+멘토링, mentoring
+커리어, career
+워크로드, workload
+번아웃, burnout
+리소스, resource
+우선순위, priority
+
+## 회의 맥락
+이미징팀 1on1 면담. 업무 진행, 이슈, 개인 목표 논의.

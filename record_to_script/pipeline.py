@@ -247,6 +247,8 @@ class TranscriptionPipeline:
                     result,
                     domain_terms=self.config.domain_terms,
                     speaker_names=pre_speaker_names,
+                    speaker_titles=self.config.speaker_titles,
+                    meeting_context=self.config.meeting_context,
                     language=self.config.language,
                     progress_callback=progress_callback,
                     api_key=self.config.api_key,
@@ -347,6 +349,7 @@ class TranscriptionPipeline:
             base_prompt=self.config.initial_prompt,
             domain_terms=self.config.domain_terms,
             language=self.config.language,
+            meeting_context=self.config.meeting_context,
         )
         if enhanced_prompt:
             logger.info("향상된 프롬프트: %s", enhanced_prompt[:100])

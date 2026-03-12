@@ -22,7 +22,7 @@ _JONGSEONG = [""] + list("ㄱㄲㄳㄴㄵㄶㄷㄹㄺㄻㄼㄽㄾㄿㅀㅁㅂㅄ
 _SIMILAR_CHOSEONG = {
     "ㅂ": {"ㅃ", "ㅍ", "ㅁ"},
     "ㅃ": {"ㅂ", "ㅍ"},
-    "ㅍ": {"ㅂ", "ㅃ", "ㅍ"},
+    "ㅍ": {"ㅂ", "ㅃ"},
     "ㅁ": {"ㅂ", "ㅁ"},
     "ㄷ": {"ㄸ", "ㅌ"},
     "ㄸ": {"ㄷ", "ㅌ"},
@@ -192,7 +192,6 @@ def generate_phonetic_corrections(
 _COMMON_CORRECTIONS = {
     # 비즈니스/회의 용어
     r"페이로그": "회의록",
-    r"수영장(?=\s|$|을|이|의|에|도)": "수정사항",
     r"원더(?=\s|$|를|가|의|에)": "언더",
     r"킹오프": "킥오프",
     r"킹 오프": "킥오프",
@@ -352,6 +351,7 @@ def build_enhanced_prompt(
     base_prompt: Optional[str] = None,
     domain_terms: Optional[List[str]] = None,
     language: Optional[str] = None,
+    meeting_context: Optional[str] = None,
 ) -> Optional[str]:
     """
     도메인 용어를 포함한 향상된 initial_prompt를 구축한다.
@@ -364,6 +364,10 @@ def build_enhanced_prompt(
     # 한국어 맥락 기본 프레임 - Whisper에 한국어 문맥을 강하게 제공
     if language == "ko" or language is None:
         parts.append("이것은 한국어 회의 녹취록입니다. 참석자들이 업무에 대해 논의합니다.")
+
+    # 회의 맥락 (Whisper에 주제 힌트 제공)
+    if meeting_context:
+        parts.append(meeting_context)
 
     # 사용자가 직접 지정한 프롬프트
     if base_prompt:

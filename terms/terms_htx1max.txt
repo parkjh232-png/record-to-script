@@ -1,0 +1,95 @@
+# HT-X1 MAX - 오가노이드 HT 촬영 연구장비 프로젝트
+# 사용: MAX 개발 미팅, MAX 관련 논의
+
+## 참여자
+# 이미징팀
+박준형/팀장
+홍신형/PM
+황홍화/실무
+이하나/실무
+Cathy Wang/실무
+# 자주 협업하는 타팀 (필요 시 주석 해제)
+# 이준수/HW팀 팀장
+# 김도엽/HW팀
+# 김태호/SW팀 팀장
+# 조항훈/SW팀
+# 이재혁/데이터분석팀 팀장
+# 박규령/QA팀
+# 구완성/CSO, Select-O PM TF
+
+## 용어
+# 제품
+HT-X1 MAX, HT-X1, TomoAnalysis, TomoStudio
+
+# 광학/하드웨어
+holotomography, HT
+refractive index, RI, 3D RI tomography
+QPI, quantitative phase imaging
+PSF, point spread function
+FOV, field of view
+numerical aperture, NA
+DMT, digital micromirror device
+SLM, spatial light modulator
+deconvolution, tomogram
+objective lens, condenser
+illumination, coherence
+magnification, resolution
+
+# 오가노이드/바이오
+organoid, 오가노이드
+spheroid, 스페로이드
+matrigel, 매트리젤
+cell culture, 세포 배양
+3D cell culture
+well plate, dish
+incubator, 인큐베이터
+live cell imaging
+time-lapse, 타임랩스
+z-stack, z-scanning
+label-free, fluorescence
+
+# 소프트웨어
+TomoAnalysis, rendering
+segmentation, 3D reconstruction
+GPU acceleration, CUDA
+stitching, tiling
+voxel, 복셀
+threshold, 임계값
+ROI, region of interest
+batch processing, 배치 처리
+
+# 하드웨어/메카닉
+motorized stage, 모터 스테이지
+autofocus, 오토포커스
+piezo, 피에조
+galvano mirror, 갈바노 미러
+beam splitter, 빔스플리터
+relay lens, 릴레이 렌즈
+tube lens, 튜브 렌즈
+optical path, 광경로
+alignment, 얼라인먼트
+jig, 지그
+fixture, 픽스쳐
+tolerance, 공차
+BOM, bill of materials
+
+# 오가노이드 추가 (STT 혼동 주의)
+Matrigel, 매트리젤
+basement membrane extract, BME
+passage, 패시지, 계대배양
+proliferation, 증식
+differentiation, 분화
+viability, 생존율
+necrosis, 괴사
+apoptosis, 세포자멸사
+morphogenesis, 형태형성
+lumen, 루멘
+crypt, 크립트
+
+# 조직
+Tomocube, 토모큐브
+BMOL, KAIST
+박용근, 박주연
+
+## 회의 맥락
+HT-X1 MAX 오가노이드 HT 촬영 연구장비 개발 프로젝트 미팅. 광학 설계, 하드웨어, 소프트웨어 개발 진행 논의.

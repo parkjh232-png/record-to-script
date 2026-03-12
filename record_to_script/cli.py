@@ -9,6 +9,7 @@ import time
 from pathlib import Path
 
 from .config import OUTPUT_FORMATS, PipelineConfig, SUPPORTED_FORMATS, WHISPER_MODELS
+from .llm_correction import _read_api_key_file
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -98,6 +99,17 @@ def build_parser() -> argparse.ArgumentParser:
         help="도메인 전문 용어 목록 (쉼표 구분, 예: '배아 선별,난자 선별,체외수정,IVF')",
     )
     parser.add_argument(
+        "--terms-file",
+        type=Path,
+        default=None,
+        help="도메인 용어 파일 경로 (terms_*.txt). --domain-terms와 병합됨",
+    )
+    parser.add_argument(
+        "--context",
+        default=None,
+        help="회의 주제/맥락 설명 (예: 'HT-X1 신제품 출시 관련 기술 검토')",
+    )
+    parser.add_argument(
         "--correction-rules",
         default=None,
         help="사용자 교정 규칙 (쉼표 구분, 예: '배하선물=배아 선별,란저선물=난자 선별')",
@@ -185,11 +197,18 @@ def _setup_api_key(args) -> tuple:
 
     # 환경변수 확인
     if os.environ.get("ANTHROPIC_API_KEY"):
-        print("  ✓ ANTHROPIC_API_KEY 환경변수 감지 → LLM 교정 활성화")
+        print("  [OK] ANTHROPIC_API_KEY 환경변수 감지 → LLM 교정 활성화")
         return True, None, None  # 환경변수 사용
     if os.environ.get("OPENAI_API_KEY"):
-        print("  ✓ OPENAI_API_KEY 환경변수 감지 → LLM 교정 활성화")
+        print("  [OK] OPENAI_API_KEY 환경변수 감지 → LLM 교정 활성화")
         return True, None, None
+
+    # API key.txt 파일 확인
+    file_key, file_provider = _read_api_key_file()
+    if file_key and file_provider:
+        provider_name = "Anthropic" if file_provider == "anthropic" else "OpenAI"
+        print(f"  [OK] API key.txt 파일 감지 ({provider_name}) → LLM 교정 활성화")
+        return True, file_key, file_provider
 
     # 대화형 입력
     print("  LLM 후교정을 사용하면 전사 품질이 크게 향상됩니다.")
@@ -204,12 +223,12 @@ def _setup_api_key(args) -> tuple:
         key = getpass.getpass("  Anthropic API Key (입력 시 표시되지 않음): ").strip()
         if key:
             if not key.startswith("sk-ant-"):
-                print("  ⚠ Anthropic API 키는 보통 'sk-ant-'로 시작합니다. 키를 확인해주세요.")
+                print("  [!] Anthropic API 키는 보통 'sk-ant-'로 시작합니다. 키를 확인해주세요.")
                 retry = _prompt("그래도 이 키를 사용할까요? (Y/n)", "n")
                 if retry.lower() not in ("y", "yes"):
                     print("  → LLM 교정 없이 진행")
                     return False, None, None
-            print("  ✓ Anthropic API 키 설정 완료")
+            print("  [OK] Anthropic API 키 설정 완료")
             return True, key, "anthropic"
         else:
             print("  → 키 미입력, LLM 교정 없이 진행")
@@ -218,12 +237,12 @@ def _setup_api_key(args) -> tuple:
         key = getpass.getpass("  OpenAI API Key (입력 시 표시되지 않음): ").strip()
         if key:
             if not key.startswith("sk-"):
-                print("  ⚠ OpenAI API 키는 보통 'sk-'로 시작합니다. 키를 확인해주세요.")
+                print("  [!] OpenAI API 키는 보통 'sk-'로 시작합니다. 키를 확인해주세요.")
                 retry = _prompt("그래도 이 키를 사용할까요? (Y/n)", "n")
                 if retry.lower() not in ("y", "yes"):
                     print("  → LLM 교정 없이 진행")
                     return False, None, None
-            print("  ✓ OpenAI API 키 설정 완료")
+            print("  [OK] OpenAI API 키 설정 완료")
             return True, key, "openai"
         else:
             print("  → 키 미입력, LLM 교정 없이 진행")
@@ -301,13 +320,104 @@ def _interactive_setup(args) -> PipelineConfig:
         print("  → 참가자: 자동 감지")
     print()
 
-    # 5. 도메인 용어
-    if args.initial_prompt:
-        initial_prompt = args.initial_prompt
-    else:
-        initial_prompt = None
-
+    # 5. 용어 파일 + 도메인 용어
+    initial_prompt = args.initial_prompt or None
     domain_terms = _parse_domain_terms(args.domain_terms) if args.domain_terms else []
+    meeting_context = args.context or ""
+    speaker_titles = {}
+    terms_file_speaker_map = {}
+
+    # 5a. 용어 파일 로딩 (--terms-file 또는 자동 탐색)
+    # terms_common.txt는 항상 자동 병합
+    selected_files = []
+    terms_file = args.terms_file
+
+    if terms_file:
+        selected_files.append(terms_file)
+    else:
+        # 오디오 파일 주변에서 자동 탐색
+        auto_found = _find_terms_files(audio_path)
+        # common 파일은 분리 (항상 자동 로드 대상)
+        common_files = [f for f in auto_found if f.name == "terms_common.txt"]
+        chooseable = [f for f in auto_found if f.name != "terms_common.txt"]
+
+        if chooseable:
+            print("  용어 파일 감지:")
+            for i, f in enumerate(chooseable, 1):
+                desc = _read_terms_desc(f)
+                if desc:
+                    print(f"    {i}) {f.name}  - {desc}")
+                else:
+                    print(f"    {i}) {f.name}")
+            print("  (복수 선택: 쉼표 구분, 예: 2,5)")
+            choice = _prompt("사용할 파일 번호 (빈칸=사용 안 함)")
+            if choice.strip():
+                for num_str in choice.split(","):
+                    num_str = num_str.strip()
+                    if num_str.isdigit():
+                        idx = int(num_str)
+                        if 1 <= idx <= len(chooseable):
+                            selected_files.append(chooseable[idx - 1])
+
+        # common 파일은 다른 파일이 선택되었을 때 자동 병합
+        if selected_files and common_files:
+            selected_files = common_files + selected_files
+
+    # 선택된 파일들 모두 로드 & 병합
+    loaded_names = []
+    all_names = []  # 참여자 명단 표시용
+    for tf in selected_files:
+        if not tf.exists():
+            continue
+        parsed = _parse_terms_file(tf)
+        if parsed["terms"]:
+            domain_terms = list(dict.fromkeys(domain_terms + parsed["terms"]))
+        if parsed["context"] and not meeting_context:
+            meeting_context = parsed["context"]
+        if parsed["speaker_titles"]:
+            speaker_titles.update(parsed["speaker_titles"])
+        if parsed["speaker_map"]:
+            terms_file_speaker_map.update(parsed["speaker_map"])
+        for name_entry in parsed["names"]:
+            name = name_entry.split("/")[0].strip()
+            if name and name not in domain_terms:
+                domain_terms.append(name)
+            if name_entry not in all_names:
+                all_names.append(name_entry)
+        loaded_names.append(tf.name)
+
+    if loaded_names:
+        print(f"  [OK] 용어 파일 로드: {', '.join(loaded_names)}")
+        if all_names:
+            names_display = [n.split("/")[0] for n in all_names]
+            print(f"    참여자: {', '.join(names_display)}")
+        if meeting_context:
+            print(f"    맥락: {meeting_context[:60]}...")
+        print(f"    용어: {len(domain_terms)}개")
+        print()
+
+        # 5a-2. 추가 참여자 질문
+        print("  이번 미팅에 추가 참여자가 있으면 입력하세요.")
+        print("  (예: 김철수/SW팀, 이영희/광학팀)")
+        extra = _prompt("추가 참여자 (없으면 빈칸)")
+        if extra:
+            for entry in extra.split(","):
+                entry = entry.strip()
+                if not entry:
+                    continue
+                if "/" in entry:
+                    name, title = entry.split("/", 1)
+                    name, title = name.strip(), title.strip()
+                    if title:
+                        speaker_titles[name] = title
+                else:
+                    name = entry
+                if name and name not in domain_terms:
+                    domain_terms.append(name)
+                print(f"    + {entry}")
+            print()
+
+    # 5b. 용어 파일 없으면 직접 입력
     if not domain_terms and not initial_prompt:
         print("  전문 용어 / 고유명사를 입력하면 인식 정확도가 올라갑니다.")
         print("  (제품명, 사람이름, 약어 등을 쉼표로 구분)")
@@ -315,15 +425,29 @@ def _interactive_setup(args) -> PipelineConfig:
         if terms_input:
             domain_terms = _parse_domain_terms(terms_input)
     if domain_terms:
-        print(f"  → 도메인 용어: {', '.join(domain_terms)}")
+        print(f"  → 도메인 용어: {', '.join(domain_terms[:10])}", end="")
+        if len(domain_terms) > 10:
+            print(f" 외 {len(domain_terms) - 10}개")
+        else:
+            print()
     if initial_prompt:
         print(f"  → 프롬프트: {initial_prompt}")
     print()
 
+    # 6. 회의 맥락
+    if not meeting_context:
+        print("  회의 주제/맥락을 한줄로 설명하면 LLM 교정 품질이 향상됩니다.")
+        ctx_input = _prompt("회의 맥락 (없으면 빈칸)")
+        if ctx_input:
+            meeting_context = ctx_input
+    if meeting_context:
+        print(f"  → 맥락: {meeting_context}")
+        print()
+
     # 사용자 교정 규칙
     correction_rules = _parse_speaker_map(args.correction_rules) if args.correction_rules else {}
 
-    # 6. 출력 경로
+    # 7. 출력 경로
     if args.output:
         output_path = args.output
     else:
@@ -339,21 +463,34 @@ def _interactive_setup(args) -> PipelineConfig:
 
     # 자동 권한 처리: 기존 파일 덮어쓰기 알림 (차단하지 않음)
     if output_path.exists():
-        print(f"  ⚠ 기존 파일 덮어쓰기: {output_path}")
+        print(f"  [!] 기존 파일 덮어쓰기: {output_path}")
     print(f"  → 출력: {output_path}")
     print()
 
-    # 7. 화자 이름 매핑
-    speaker_map = _parse_speaker_map(args.speaker_map)
+    # 8. 화자 이름 매핑 (직책 포함)
+    speaker_map, cli_titles = _parse_speaker_with_titles(args.speaker_map)
+    speaker_titles.update(cli_titles)
+
+    # 용어 파일에서 가져온 speaker_map 병합 (CLI가 우선)
+    for k, v in terms_file_speaker_map.items():
+        if k not in speaker_map:
+            speaker_map[k] = v
+
     if not speaker_map:
-        print("  화자 이름을 미리 지정하면 결과에 실명이 표시됩니다.")
-        print("  (예: Speaker1=이준수,Speaker2=김태호)")
+        print("  화자 이름과 직책을 지정하면 정확도가 향상됩니다.")
+        print("  (예: Speaker1=이준수/팀장,Speaker2=김태호/대리)")
+        print("  직책 생략 가능: Speaker1=이준수,Speaker2=김태호")
         map_input = _prompt("화자 매핑 (없으면 빈칸)")
         if map_input:
-            speaker_map = _parse_speaker_map(map_input)
+            speaker_map, input_titles = _parse_speaker_with_titles(map_input)
+            speaker_titles.update(input_titles)
     if speaker_map:
         for k, v in speaker_map.items():
-            print(f"  → {k} = {v}")
+            title = speaker_titles.get(v, "")
+            if title:
+                print(f"  → {k} = {v} ({title})")
+            else:
+                print(f"  → {k} = {v}")
     print()
 
     # 설정 요약 후 자동 진행
@@ -374,9 +511,11 @@ def _interactive_setup(args) -> PipelineConfig:
         output_format=args.output_format,
         merge_gap=args.merge_gap,
         initial_prompt=initial_prompt,
-        speaker_map=speaker_map,
+        speaker_map=speaker_map if speaker_map else None,
+        speaker_titles=speaker_titles if speaker_titles else None,
         domain_terms=domain_terms if domain_terms else None,
         correction_rules=correction_rules if correction_rules else None,
+        meeting_context=meeting_context if meeting_context else None,
         clustering_threshold=args.clustering_threshold,
         enable_llm_correction=enable_llm,
         condition_on_previous_text=not args.no_context,
@@ -392,6 +531,168 @@ def _parse_domain_terms(raw: str) -> list:
     return [t.strip() for t in raw.split(",") if t.strip()]
 
 
+def _parse_terms_file(file_path: Path) -> dict:
+    """용어 파일을 파싱한다.
+
+    지원 형식:
+        # 주석
+        ## 섹션명 (용어/인명/회의 맥락 등)
+        용어1, 용어2       (쉼표 구분)
+        용어3              (줄 단위)
+
+    Returns:
+        {
+            "terms": ["용어1", "용어2", ...],
+            "names": ["이름1/직책", ...],
+            "context": "회의 맥락 문장",
+            "speaker_map": {"Speaker1": "이름", ...},
+            "speaker_titles": {"이름": "직책", ...},
+        }
+    """
+    result = {
+        "terms": [],
+        "names": [],
+        "context": "",
+        "speaker_map": {},
+        "speaker_titles": {},
+    }
+
+    try:
+        text = file_path.read_text(encoding="utf-8")
+    except Exception:
+        try:
+            text = file_path.read_text(encoding="cp949")
+        except Exception:
+            return result
+
+    current_section = "terms"  # 기본 섹션
+    _SECTION_MAP = {
+        "용어": "terms", "terms": "terms", "키워드": "terms", "keywords": "terms",
+        "제품": "terms", "기술": "terms", "product": "terms",
+        "인명": "names", "참여자": "names", "참석자": "names",
+        "names": "names", "participants": "names", "speakers": "names",
+        "맥락": "context", "회의 맥락": "context", "context": "context",
+        "주제": "context", "topic": "context",
+        "화자": "speaker_map", "speaker map": "speaker_map",
+    }
+
+    for line in text.splitlines():
+        line = line.strip()
+
+        # 빈 줄 스킵
+        if not line:
+            continue
+
+        # 주석 (# 으로 시작하지만 ## 아닌 것)
+        if line.startswith("#") and not line.startswith("##"):
+            continue
+
+        # 섹션 헤더 (## ...)
+        if line.startswith("##"):
+            section_name = line.lstrip("#").strip().lower()
+            # 부분 매칭으로 섹션 결정
+            matched = False
+            for key, val in _SECTION_MAP.items():
+                if key in section_name:
+                    current_section = val
+                    matched = True
+                    break
+            if not matched:
+                current_section = "terms"  # 모르는 섹션은 용어로
+            continue
+
+        # 내용 파싱
+        if current_section == "terms":
+            # 쉼표로 구분된 여러 용어 또는 줄 단위
+            for term in line.split(","):
+                term = term.strip()
+                if term:
+                    result["terms"].append(term)
+
+        elif current_section == "names":
+            # 형식: 이름/직책 또는 이름 또는 쉼표 구분
+            for entry in line.split(","):
+                entry = entry.strip()
+                if not entry:
+                    continue
+                result["names"].append(entry)
+                # 이름/직책 분리
+                if "/" in entry:
+                    name, title = entry.split("/", 1)
+                    name, title = name.strip(), title.strip()
+                    if name and title:
+                        result["speaker_titles"][name] = title
+
+        elif current_section == "context":
+            # 회의 맥락은 줄을 연결
+            if result["context"]:
+                result["context"] += " " + line
+            else:
+                result["context"] = line
+
+        elif current_section == "speaker_map":
+            # Speaker1=이름 형식
+            if "=" in line:
+                for pair in line.split(","):
+                    pair = pair.strip()
+                    if "=" in pair:
+                        key, value = pair.split("=", 1)
+                        result["speaker_map"][key.strip()] = value.strip()
+
+    # 중복 제거
+    result["terms"] = list(dict.fromkeys(result["terms"]))
+    return result
+
+
+def _find_terms_files(audio_path: Path) -> list:
+    """오디오 파일 주변에서 용어 파일을 자동 탐색한다.
+
+    탐색 위치 (순서대로):
+        1. 오디오 파일과 같은 디렉토리
+        2. 프로젝트 루트 디렉토리
+        3. 프로젝트 루트의 terms/ 디렉토리
+    패턴: terms.txt, terms_*.txt
+    """
+    found = []
+    search_dirs = [audio_path.parent]
+
+    # 프로젝트 루트 (record_to_script 패키지의 부모)
+    project_root = Path(__file__).parent.parent
+    if project_root.resolve() != audio_path.parent.resolve():
+        search_dirs.append(project_root)
+
+    # terms/ 서브디렉토리
+    terms_dir = project_root / "terms"
+    if terms_dir.is_dir():
+        search_dirs.append(terms_dir)
+
+    for d in search_dirs:
+        for pattern in ["terms.txt", "terms_*.txt"]:
+            found.extend(sorted(d.glob(pattern)))
+
+    # 중복 제거
+    seen = set()
+    unique = []
+    for f in found:
+        resolved = f.resolve()
+        if resolved not in seen:
+            seen.add(resolved)
+            unique.append(f)
+    return unique
+
+
+def _read_terms_desc(file_path: Path) -> str:
+    """용어 파일의 첫 줄 주석에서 설명을 추출한다."""
+    try:
+        with open(file_path, encoding="utf-8") as f:
+            first_line = f.readline().strip()
+        if first_line.startswith("#"):
+            return first_line.lstrip("#").strip()
+    except Exception:
+        pass
+    return ""
+
+
 def _parse_speaker_map(raw: str) -> dict:
     """'Speaker1=이준수,Speaker2=김태호' 형식을 dict로 파싱한다."""
     if not raw:
@@ -403,6 +704,36 @@ def _parse_speaker_map(raw: str) -> dict:
             key, value = pair.split("=", 1)
             result[key.strip()] = value.strip()
     return result
+
+
+def _parse_speaker_with_titles(raw: str) -> tuple:
+    """'Speaker1=이준수/팀장,Speaker2=김태호/대리' 형식을 파싱한다.
+
+    Returns:
+        (speaker_map, speaker_titles) 튜플
+        speaker_map: {"Speaker1": "이준수", ...}
+        speaker_titles: {"이준수": "팀장", ...}
+    """
+    if not raw:
+        return {}, {}
+    speaker_map = {}
+    speaker_titles = {}
+    for pair in raw.split(","):
+        pair = pair.strip()
+        if "=" not in pair:
+            continue
+        key, value = pair.split("=", 1)
+        key = key.strip()
+        value = value.strip()
+        if "/" in value:
+            name, title = value.split("/", 1)
+            name, title = name.strip(), title.strip()
+            speaker_map[key] = name
+            if title:
+                speaker_titles[name] = title
+        else:
+            speaker_map[key] = value
+    return speaker_map, speaker_titles
 
 
 def _direct_setup(args) -> PipelineConfig:
@@ -417,9 +748,46 @@ def _direct_setup(args) -> PipelineConfig:
             args.audio.stem + "_script." + args.output_format
         )
 
-    speaker_map = _parse_speaker_map(args.speaker_map)
-    domain_terms = _parse_domain_terms(args.domain_terms) if args.domain_terms else None
+    speaker_map, speaker_titles = _parse_speaker_with_titles(args.speaker_map)
+    domain_terms = _parse_domain_terms(args.domain_terms) if args.domain_terms else []
     correction_rules = _parse_speaker_map(args.correction_rules) if args.correction_rules else None
+    meeting_context = args.context or None
+
+    # API 키 확인 (환경변수 없으면 파일에서 로드)
+    api_key = None
+    api_provider = None
+    if not args.no_llm and not os.environ.get("ANTHROPIC_API_KEY") and not os.environ.get("OPENAI_API_KEY"):
+        api_key, api_provider = _read_api_key_file()
+
+    # 용어 파일 로딩 (지정된 파일 + common 자동 병합)
+    selected_files = []
+    if args.terms_file:
+        selected_files.append(args.terms_file)
+    else:
+        auto_found = _find_terms_files(args.audio)
+        # 비대화형에서는 common만 자동 로드
+        for f in auto_found:
+            if f.name == "terms_common.txt":
+                selected_files.append(f)
+
+    for tf in selected_files:
+        if not tf.exists():
+            continue
+        parsed = _parse_terms_file(tf)
+        if parsed["terms"]:
+            domain_terms = list(dict.fromkeys(domain_terms + parsed["terms"]))
+        if parsed["context"] and not meeting_context:
+            meeting_context = parsed["context"]
+        if parsed["speaker_titles"]:
+            speaker_titles.update(parsed["speaker_titles"])
+        if parsed["speaker_map"]:
+            for k, v in parsed["speaker_map"].items():
+                if k not in speaker_map:
+                    speaker_map[k] = v
+        for name_entry in parsed["names"]:
+            name = name_entry.split("/")[0].strip()
+            if name and name not in domain_terms:
+                domain_terms.append(name)
 
     # 비대화형에서도 출력 디렉토리 자동 생성
     output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -437,12 +805,16 @@ def _direct_setup(args) -> PipelineConfig:
         output_format=args.output_format,
         merge_gap=args.merge_gap,
         initial_prompt=args.initial_prompt,
-        speaker_map=speaker_map,
-        domain_terms=domain_terms,
+        speaker_map=speaker_map if speaker_map else None,
+        speaker_titles=speaker_titles if speaker_titles else None,
+        domain_terms=domain_terms if domain_terms else None,
         correction_rules=correction_rules,
+        meeting_context=meeting_context,
         clustering_threshold=args.clustering_threshold,
         enable_llm_correction=not args.no_llm,
         condition_on_previous_text=not args.no_context,
+        api_key=api_key,
+        api_provider=api_provider,
     )
 
 
@@ -505,7 +877,7 @@ def main():
         """막힘 감지 시 사용자에게 상태를 알린다."""
         print(file=sys.stderr)
         print("=" * 50, file=sys.stderr)
-        print("  ⚠ 진행 막힘 감지!", file=sys.stderr)
+        print("  [!] 진행 막힘 감지!", file=sys.stderr)
         print("=" * 50, file=sys.stderr)
         print(diagnosis, file=sys.stderr)
         print(file=sys.stderr)

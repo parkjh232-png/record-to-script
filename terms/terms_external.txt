@@ -1,0 +1,59 @@
+# 외부 미팅 - 일반 (파트너/고객)
+# 사용: 기타 외부 미팅. 참여자를 미팅에 맞게 수정하세요.
+
+## 참여자
+# Tomocube (참석자만 남기세요)
+박준형/팀장
+# 홍신형/팀원
+# 박재형/팀원
+# 황홍화/팀원
+# 이하나/팀원
+# Cathy Wang/팀원
+# 외부 (미팅에 맞게 추가하세요)
+# 홍길동/소속
+
+## 용어
+# 제품/플랫폼
+HT-X1, HT-X1 MAX, HT-X1 mini, HT-X1 plus
+Select-O, TomoAnalysis, TomoStudio
+holotomography, HT
+
+# 핵심 기술
+refractive index, RI, 3D RI tomography
+QPI, quantitative phase imaging
+label-free, non-invasive
+live cell imaging
+
+# 조직
+Tomocube, 토모큐브
+
+# 영업/비즈니스 (외부 미팅에서 자주)
+quotation, 견적, 견적서
+PO, purchase order, 발주
+lead time, 리드타임
+installation, 설치
+training, 트레이닝
+service contract, 유지보수 계약
+warranty, 워런티
+trade-in, 트레이드인
+on-site, 온사이트
+remote support, 원격 지원
+application note, 애플리케이션 노트
+publication, 논문
+reference site, 레퍼런스 사이트
+PI, principal investigator
+grant, 연구비, 과제
+NIH, NRF, 한국연구재단
+
+# 제품 사양/데모 관련
+throughput, 처리량
+resolution, 해상도
+sensitivity, 민감도
+compatibility, 호환성
+workflow, 워크플로우
+user interface, UI
+upgrade, 업그레이드
+configuration, 구성
+
+## 회의 맥락
+외부 파트너/고객 미팅.

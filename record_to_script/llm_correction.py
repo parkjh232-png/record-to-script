@@ -4,6 +4,7 @@ import json
 import logging
 import os
 import re
+from pathlib import Path
 from typing import Dict, List, Optional
 
 from .config import TranscribedSegment
@@ -16,8 +17,43 @@ _CHUNK_SIZE = 30
 _OVERLAP = 3
 
 
+def _read_api_key_file() -> tuple:
+    """프로젝트 디렉토리의 'API key.txt' 파일에서 API 키를 읽는다.
+
+    Returns:
+        (api_key, api_provider) 튜플. 파일이 없거나 읽기 실패 시 (None, None).
+    """
+    key_file = Path(__file__).parent.parent / "API key.txt"
+    if not key_file.exists():
+        return (None, None)
+
+    try:
+        key = key_file.read_text(encoding="utf-8").strip()
+        if not key:
+            return (None, None)
+
+        # 키 형식으로 provider 자동 감지
+        if key.startswith("sk-ant-"):
+            logger.info("API key.txt에서 Anthropic API 키 로드")
+            return (key, "anthropic")
+        elif key.startswith("sk-"):
+            logger.info("API key.txt에서 OpenAI API 키 로드")
+            return (key, "openai")
+        else:
+            logger.warning("API key.txt의 키 형식을 인식할 수 없습니다.")
+            return (None, None)
+    except Exception as e:
+        logger.warning("API key.txt 읽기 실패: %s", e)
+        return (None, None)
+
+
 def _get_api_client(api_key: str = None, api_provider: str = None):
     """사용 가능한 LLM API 클라이언트를 반환한다. (anthropic 우선, openai 대안)
+
+    우선순위:
+        1. 런타임에 입력받은 API 키 (api_key + api_provider)
+        2. 환경변수 (ANTHROPIC_API_KEY / OPENAI_API_KEY)
+        3. 프로젝트 디렉토리의 'API key.txt' 파일
 
     Args:
         api_key: 런타임에 입력받은 API 키 (환경변수보다 우선)
@@ -60,12 +96,32 @@ def _get_api_client(api_key: str = None, api_provider: str = None):
         except ImportError:
             logger.warning("openai 패키지 미설치. pip install openai")
 
+    # 3) API key.txt 파일
+    file_key, file_provider = _read_api_key_file()
+    if file_key and file_provider:
+        if file_provider == "anthropic":
+            try:
+                import anthropic
+                client = anthropic.Anthropic(api_key=file_key)
+                return ("anthropic", client)
+            except ImportError:
+                logger.warning("anthropic 패키지 미설치. pip install anthropic")
+        elif file_provider == "openai":
+            try:
+                import openai
+                client = openai.OpenAI(api_key=file_key)
+                return ("openai", client)
+            except ImportError:
+                logger.warning("openai 패키지 미설치. pip install openai")
+
     return (None, None)
 
 
 def _build_system_prompt(
     domain_terms: Optional[List[str]] = None,
     speaker_names: Optional[Dict[str, str]] = None,
+    speaker_titles: Optional[Dict[str, str]] = None,
+    meeting_context: Optional[str] = None,
     language: Optional[str] = None,
 ) -> str:
     """LLM 후교정용 시스템 프롬프트를 구축한다."""
@@ -101,15 +157,31 @@ def _build_system_prompt(
 삭제할 줄: [REMOVE]
 추가 설명이나 주석은 절대 붙이지 마세요."""
 
+    if meeting_context:
+        prompt += f"\n\n## 회의 맥락\n{meeting_context}"
+        prompt += "\n이 맥락을 참고하여 해당 주제와 관련된 용어가 올바르게 교정되도록 하세요."
+
     if domain_terms:
         terms_str = ", ".join(domain_terms)
         prompt += f"\n\n## 도메인 전문용어 (반드시 이 표기를 사용)\n{terms_str}"
 
     if speaker_names:
-        names_str = ", ".join(f"{k}={v}" for k, v in speaker_names.items())
-        prompt += f"\n\n## 화자 이름\n{names_str}"
+        # 직책 정보가 있으면 이름과 함께 표시
+        name_parts = []
+        for k, v in speaker_names.items():
+            title = speaker_titles.get(v, "") if speaker_titles else ""
+            if title:
+                name_parts.append(f"{k}={v}({title})")
+            else:
+                name_parts.append(f"{k}={v}")
+        names_str = ", ".join(name_parts)
+        prompt += f"\n\n## 화자 정보\n{names_str}"
 
-        # 인명 일관성 교정 힌트: 화자 이름과 유사한 오인식 패턴을 미리 제시
+        if speaker_titles:
+            prompt += "\n직책/호칭 관련 오인식도 교정하세요."
+            prompt += "\n예: '팀장님'이 '팀정님', '팀짱님'으로 오인식될 수 있습니다."
+
+        # 인명 일관성 교정 힌트
         name_values = list(speaker_names.values())
         if name_values:
             prompt += "\n\n## 인명 교정 힌트"
@@ -217,6 +289,8 @@ def correct_with_llm(
     segments: List[TranscribedSegment],
     domain_terms: Optional[List[str]] = None,
     speaker_names: Optional[Dict[str, str]] = None,
+    speaker_titles: Optional[Dict[str, str]] = None,
+    meeting_context: Optional[str] = None,
     language: Optional[str] = None,
     progress_callback=None,
     api_key: str = None,
@@ -230,6 +304,8 @@ def correct_with_llm(
     Args:
         api_key: 런타임에 입력받은 API 키
         api_provider: 런타임에 지정된 provider ("anthropic" 또는 "openai")
+        speaker_titles: 화자별 직책 (예: {"이준수": "팀장"})
+        meeting_context: 회의 주제/맥락 설명
     """
     provider, client = _get_api_client(api_key=api_key, api_provider=api_provider)
     if client is None:
@@ -244,18 +320,22 @@ def correct_with_llm(
     system_prompt = _build_system_prompt(
         domain_terms=domain_terms,
         speaker_names=speaker_names,
+        speaker_titles=speaker_titles,
+        meeting_context=meeting_context,
         language=language,
     )
 
     call_fn = _call_anthropic if provider == "anthropic" else _call_openai
 
-    # 청크 분할
+    # 청크 분할 (오버랩 포함 - 맥락 연속성 확보)
     chunks = []
     i = 0
     while i < len(segments):
         end = min(i + _CHUNK_SIZE, len(segments))
         chunks.append((i, end))
-        i = end
+        if end >= len(segments):
+            break
+        i = end - _OVERLAP  # 이전 청크 마지막 _OVERLAP개를 다음 청크에 포함
 
     all_corrected = []
     total_chunks = len(chunks)
@@ -270,6 +350,11 @@ def correct_with_llm(
         try:
             response_text = call_fn(client, system_prompt, user_text)
             corrected_chunk = _parse_llm_response(response_text, chunk_segments)
+
+            # 오버랩 영역 중복 제거: 첫 번째 청크가 아니면 앞쪽 오버랩 부분 제거
+            if chunk_idx > 0 and _OVERLAP > 0:
+                corrected_chunk = corrected_chunk[_OVERLAP:]
+
             all_corrected.extend(corrected_chunk)
             logger.info(
                 "LLM 교정 청크 %d/%d 완료: %d → %d 세그먼트",
@@ -280,7 +365,11 @@ def correct_with_llm(
             logger.warning(
                 "LLM 교정 청크 %d 실패, 원본 유지: %s", chunk_idx + 1, e,
             )
-            all_corrected.extend(chunk_segments)
+            # 실패 시에도 오버랩 중복 제거
+            if chunk_idx > 0 and _OVERLAP > 0:
+                all_corrected.extend(chunk_segments[_OVERLAP:])
+            else:
+                all_corrected.extend(chunk_segments)
 
     if progress_callback:
         progress_callback("llm_correction", 1.0)

@@ -6,6 +6,36 @@ Format based on [Keep a Changelog](https://keepachangelog.com/), versioning foll
 
 ---
 
+## [0.3.0] - 2026-03-12
+
+### Added
+- **용어 파일 시스템 (`--terms-file`)**: 프로젝트별 terms 파일로 도메인 용어/참여자/회의 맥락을 관리
+  - 섹션 기반 파서 (`## 용어`, `## 참여자`, `## 회의 맥락`, `## 화자`)
+  - 자동 탐색: 오디오 파일 디렉토리, 프로젝트 루트, `terms/` 서브디렉토리
+  - `terms_common.txt` 자동 병합: 다른 파일 선택 시 공통 파일 항상 로드
+  - 복수 파일 선택 (쉼표 구분, 예: `2,5`)
+  - 추가 참여자 실시간 입력 (`이름/직책` 형식)
+- **회의 맥락 (`--context`)**: LLM 시스템 프롬프트 + Whisper initial_prompt에 맥락 전달
+- **화자 직책 정보**: `이름/직책` 형식으로 파싱, LLM 프롬프트에 반영하여 호칭 오인식 교정
+- **API key.txt 파일 로딩**: 프로젝트 디렉토리의 `API key.txt`에서 키 자동 감지 (키 prefix로 provider 판별)
+- **terms/ 디렉토리**: 10개 프로젝트별 용어 파일 (공통, 팀미팅, HT-X1 MAX, Select-O, BMOL, 외부 IVF, 외부 일반, 1on1, 임시, 전사 인원)
+  - 한영 코드스위칭 용어, 경쟁사/비교 장비명, 영업/비즈니스 용어, 임상 워크플로우 용어 등
+
+### Changed
+- `_build_system_prompt()`: `speaker_titles`, `meeting_context` 파라미터 추가, 인명 교정 힌트 섹션 추가
+- `build_enhanced_prompt()`: `meeting_context` 파라미터 추가, Whisper에 주제 힌트 전달
+- `_direct_setup()`: 비대화형 모드에서도 API key.txt 로드 및 `terms_common.txt` 자동 로드
+- Unicode 호환: `✓` → `[OK]`, `⚠` → `[!]` (Windows cp949 인코딩 호환)
+
+### Fixed
+- **LLM 청크 오버랩 미적용**: `_OVERLAP=3` 상수가 정의만 되고 사용되지 않던 버그 수정 → 청크 간 3개 세그먼트 오버랩 + 중복 제거
+- **terms 파일 이중 파싱**: 참여자 표시를 위해 같은 파일을 두 번 파싱하던 비효율 수정
+- **위험한 교정 규칙 제거**: "수영장"→"수정사항" 오교정 규칙 삭제
+- **음운 유사 테이블 수정**: `_SIMILAR_CHOSEONG`에서 ㅍ의 자기참조 제거
+- **파일 읽기 최적화**: `_read_terms_desc()`가 전체 파일 대신 첫 줄만 읽도록 변경
+
+---
+
 ## [0.2.0] - 2026-03-12
 
 ### Added

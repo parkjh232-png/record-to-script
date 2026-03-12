@@ -1,0 +1,86 @@
+# Tomocube 공통 - 모든 미팅에 자동 로드
+# 이 파일은 다른 terms 파일과 항상 병합됩니다.
+
+## 용어
+# 회사/조직
+Tomocube, 토모큐브
+이미징팀, HW개발팀, SW개발팀, 데이터분석팀, AI팀
+QA팀, 고객개발팀, APAC영업, 생산팀
+R&D, PM, CSO, COO, CTO
+Life Science, Precision, TF
+
+# 제품 라인업
+HT-X1, HT-X1 MAX, HT-X1 mini, HT-X1 plus
+Select-O
+TomoAnalysis, TomoStudio
+
+# 핵심 기술 (거의 모든 미팅에서 언급)
+holotomography, HT
+refractive index, RI
+3D RI tomography
+QPI, quantitative phase imaging
+label-free, non-invasive
+live cell imaging
+
+# 자주 언급되는 샘플/응용 분야
+cell, 세포
+tissue, 조직
+blood cell, 혈구
+red blood cell, RBC, 적혈구
+white blood cell, WBC, 백혈구
+platelet, 혈소판
+bacteria, 박테리아
+yeast, 효모
+neuron, 뉴런, 신경세포
+stem cell, 줄기세포
+cancer cell, 암세포
+fibroblast, 섬유아세포
+macrophage, 대식세포
+T cell, B cell
+drug response, 약물 반응
+toxicity, 독성
+phenotyping, 표현형 분석
+
+# 협력 기관
+BMOL, KAIST
+분당차병원, CHA병원, Avenue
+
+# 한영 코드스위칭 (미팅에서 자주 쓰는 외래어/약어)
+스펙, spec, specification
+딜리버리, delivery
+마일스톤, milestone
+타임라인, timeline
+데드라인, deadline
+로드맵, roadmap
+피드백, feedback
+리뷰, review
+데모, demo
+PoC, proof of concept
+MVP, minimum viable product
+KPI, OKR
+BOM, bill of materials
+EOL, end of life
+NRE, non-recurring engineering
+
+# 업무/프로젝트 관리 용어
+스프린트, sprint
+백로그, backlog
+이슈 트래커, Jira, Confluence
+릴리즈, release
+QA, quality assurance
+버그픽스, bugfix, hotfix
+펌웨어, firmware
+얼라인, align, alignment
+
+# 경쟁사/비교 장비 (미팅에서 언급 가능)
+Nanolive, 나노라이브
+PHI Optics, 파이옵틱스
+Lyncee Tec, 린씨텍
+Phasics, 페이직스
+Nikon, 니콘
+Zeiss, 자이스
+Olympus, 올림푸스, Evident
+Leica, 라이카
+confocal, 컨포칼
+phase contrast, 위상차
+DIC, differential interference contrast

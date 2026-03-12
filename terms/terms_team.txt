@@ -1,0 +1,54 @@
+# Tomocube Imaging Team - 팀 정기미팅
+# 사용: 이미징팀 주간회의, 팀 전체회의
+
+## 참여자
+박준형/팀장
+홍신형/팀원
+박재형/팀원
+황홍화/팀원
+이하나/팀원
+Cathy Wang/팀원
+# 게스트 참석 시 주석 해제
+# 구완성/CSO, Select-O PM TF
+# 고성호/COO
+
+## 용어
+# 제품/플랫폼
+HT-X1, HT-X1 MAX, HT-X1 mini, HT-X1 plus
+Select-O, TomoAnalysis, TomoStudio
+holotomography, HT
+
+# 광학/이미징
+refractive index, RI, 3D RI tomography
+QPI, quantitative phase imaging
+PSF, point spread function
+FOV, field of view
+numerical aperture, NA
+DMT, digital micromirror device
+SLM, spatial light modulator
+deconvolution, tomogram
+fluorescence, label-free
+
+# 조직/프로젝트
+Tomocube, 토모큐브
+이미징팀, R&D, PM
+BMOL, KAIST
+오가노이드, organoid
+IVF, 난자, 배아, oocyte
+
+# 업무 용어 (팀미팅에서 자주 사용)
+WBS, 일정표
+스펙, spec
+이슈, blocker
+딜리버리, delivery
+마일스톤, milestone
+데모, demo
+얼라인, alignment
+코드리뷰, code review
+PR, pull request
+배포, deploy
+펌웨어, firmware
+캘리브레이션, calibration
+
+## 회의 맥락
+이미징팀 정기 팀미팅. 제품 개발 진행상황, 이슈 공유, 일정 논의.

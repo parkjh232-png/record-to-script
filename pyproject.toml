@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "record-to-script"
-version = "0.2.0"
+version = "0.3.0"
 description = "회의 녹음을 화자분리 타임스탬프 스크립트로 변환하는 도구"
 requires-python = ">=3.8"
 dependencies = [

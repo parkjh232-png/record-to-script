@@ -1,0 +1,106 @@
+# Select-O - IVF 난자 HT기반 선별기 프로젝트
+# 사용: Select-O 개발 미팅, IVF 관련 논의
+
+## 참여자
+# 이미징팀
+박준형/팀장
+박재형/실무
+# BMOL (필요 시 주석 해제)
+# 이정하/박사
+# 손민수/대학원생
+# 외부 (필요 시 주석 해제)
+# 신태섭/분당차병원 연구원
+# 김지향/분당차병원 교수
+# Daria/Avenue 연구원
+# 자주 협업하는 타팀/경영진 (필요 시 주석 해제)
+# 구완성/CSO, Select-O PM TF
+# 고성호/COO
+# 김태호/SW팀 팀장
+# 이재혁/데이터분석팀 팀장
+# 류동민/AI
+# 김혜진/고객개발팀 팀장
+
+## 용어
+# 제품
+Select-O, HT-X1
+
+# IVF/생식의학
+IVF, in vitro fertilization, 체외수정
+oocyte, 난자, 난모세포
+embryo, 배아
+배아 선별, 난자 선별
+fertilization, 수정
+blastocyst, 배반포
+morula, 상실배
+zona pellucida, 투명대
+cumulus cell, 난구세포
+granulosa cell, 과립막세포
+follicle, 난포
+ovulation, 배란
+intracytoplasmic sperm injection, ICSI
+preimplantation genetic testing, PGT
+AMH, FSH, LH
+estradiol, progesterone
+cryopreservation, 동결보존
+vitrification, 유리화동결
+thawing, 해동
+
+# 광학/이미징
+holotomography, HT
+refractive index, RI
+QPI, quantitative phase imaging
+label-free
+non-invasive, 비침습
+morphology, 형태학
+assessment, grading
+
+# AI/분류
+classification, 분류
+AI model, deep learning
+inference, prediction
+sensitivity, specificity
+accuracy, AUC, ROC
+
+# 규제/인허가
+CE marking, FDA, MFDS
+IVD, in vitro diagnostic
+RUO, research use only
+clinical trial, 임상시험
+IRB, 임상윤리위원회
+GMP, ISO 13485
+510(k), De Novo, PMA
+인허가, 허가 경로
+DHF, design history file
+V&V, verification and validation
+risk management, ISO 14971
+usability, IEC 62366
+
+# IVF 장비/워크플로우 (STT 혼동 주의)
+micromanipulator, 마이크로매니퓰레이터
+holding pipette, 홀딩 피펫
+injection pipette, 인젝션 피펫
+heated stage, 히팅 스테이지
+CO2 incubator
+time-lapse incubator
+EmbryoScope, 엠브리오스코프
+GERI, 제리
+culture media, 배양액
+mineral oil, 미네랄 오일
+droplet culture, 드롭렛 배양
+day 3, day 5, 이식일
+
+# 경쟁/비교 기술
+morphokinetics, 형태동역학
+AI grading, 자동 등급
+time-lapse monitoring
+Gardner grading, 가드너 등급
+Istanbul consensus
+
+# 조직
+Tomocube, 토모큐브
+BMOL, KAIST
+이정하, 손민수
+Fertility, 생식센터
+
+## 회의 맥락
+Select-O IVF 난자 HT기반 선별기 개발 프로젝트 미팅. AI 기반 난자 품질 평가, 임상 검증, 규제 대응 논의.

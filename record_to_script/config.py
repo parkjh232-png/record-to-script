@@ -37,8 +37,10 @@ class PipelineConfig:
     max_merged_duration: float = 30.0
     initial_prompt: Optional[str] = None
     speaker_map: Optional[Dict[str, str]] = None
+    speaker_titles: Optional[Dict[str, str]] = None  # 화자별 직책 (예: {"이준수": "팀장"})
     domain_terms: Optional[List[str]] = None
     correction_rules: Optional[Dict[str, str]] = None
+    meeting_context: Optional[str] = None  # 회의 주제/맥락 한줄 설명
     word_confidence_threshold: float = 0.10
     speaker_merge_gap: float = 0.8
     log_prob_threshold: Optional[float] = None

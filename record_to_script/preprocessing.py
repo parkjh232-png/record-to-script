@@ -91,13 +91,14 @@ def preprocess_audio(audio_path: Path, output_dir: Path) -> Path:
     output_path = output_dir / "preprocessed.wav"
 
     # ffmpeg로 직접 변환: mono, 16kHz, 16-bit PCM, 볼륨 정규화
+    # loudnorm은 긴 파일(1시간+)에서 메모리 부족 발생 가능 → volume 필터 사용
     cmd = [
         ffmpeg,
         "-i", str(audio_path),
         "-ac", "1",                    # mono
         "-ar", str(DEFAULT_SAMPLE_RATE),  # 16kHz
         "-sample_fmt", "s16",          # 16-bit
-        "-af", "loudnorm",             # EBU R128 라우드니스 정규화
+        "-af", "volume=1.5",           # 볼륨 증폭 (loudnorm 대체, 메모리 안전)
         "-y",                          # 덮어쓰기
         str(output_path),
     ]
@@ -108,7 +109,7 @@ def preprocess_audio(audio_path: Path, output_dir: Path) -> Path:
         cmd,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
-        timeout=600,
+        timeout=1800,  # 긴 파일 대비 30분 타임아웃
     )
 
     if result.returncode != 0:
@@ -118,11 +119,15 @@ def preprocess_audio(audio_path: Path, output_dir: Path) -> Path:
     if not output_path.exists():
         raise RuntimeError("FFmpeg 변환 결과 파일이 생성되지 않았습니다.")
 
-    # 노이즈 제거 (회의실 배경 소음 억제)
-    try:
-        output_path = _apply_noise_reduction(output_path)
-    except Exception as e:
-        logger.warning("노이즈 제거 실패, 원본 사용: %s", e)
+    # 노이즈 제거 (회의실 배경 소음 억제) - 긴 파일은 메모리 문제로 건너뜀
+    duration_check = get_audio_duration(output_path)
+    if duration_check > 3600:
+        logger.info("오디오 길이 %.0f분 - 노이즈 제거 건너뜀 (메모리 보호)", duration_check / 60)
+    else:
+        try:
+            output_path = _apply_noise_reduction(output_path)
+        except Exception as e:
+            logger.warning("노이즈 제거 실패, 원본 사용: %s", e)
 
     duration = get_audio_duration(output_path)
     logger.info("전처리 완료: %.1f초 (%.1f분)", duration, duration / 60)
