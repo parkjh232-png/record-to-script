@@ -1,8 +1,9 @@
 """파이프라인 오케스트레이터 - 전체 처리 흐름을 관리한다."""
 
 import logging
+import math
+import shutil
 import subprocess
-import sys
 import tempfile
 import threading
 import time
@@ -21,16 +22,17 @@ from .alignment import (
     remove_hotword_hallucinations,
     remove_repeated_segments,
 )
-from .config import PipelineConfig, TranscribedSegment, DiarizedSegment
+from .config import PipelineConfig, TranscribedSegment, TranscriptionParams, DiarizedSegment, CorrectionLog
 from .formatting import assign_speaker_names, format_transcript
 from .llm_correction import correct_with_llm
+from .utils import find_nearest_speaker
 from .postcorrection import (
     apply_corrections,
     build_correction_map,
     build_enhanced_prompt,
     generate_phonetic_corrections,
 )
-from .preprocessing import get_audio_duration, preprocess_audio
+from .preprocessing import check_ffmpeg, get_audio_duration, preprocess_audio, preprocess_audio_for_diarization
 
 logger = logging.getLogger(__name__)
 
@@ -98,10 +100,12 @@ class StallWatchdog:
                 if should_report:
                     self._stall_reported_for = stall_key
 
-            if should_report:
-                diagnosis = self._diagnose_stall(stage, elapsed_since_progress)
-                if self._on_stall:
-                    self._on_stall(stage, diagnosis)
+            if not should_report:
+                continue
+
+            diagnosis = self._diagnose_stall(stage, elapsed_since_progress)
+            if self._on_stall:
+                self._on_stall(stage, diagnosis)
 
     @staticmethod
     def _diagnose_stall(stage: str, elapsed: float) -> str:
@@ -204,16 +208,19 @@ class TranscriptionPipeline:
         try:
             tmp_dir = Path(tempfile.mkdtemp(prefix="record_to_script_"))
 
-            # 1. 전처리
+            # 1. 전처리 (전사용 + 화자분리용 별도 생성)
             self._report(progress_callback, "preprocessing", 0.0)
             wav_path = preprocess_audio(self.config.audio_path, tmp_dir)
+            wav_path_diar = preprocess_audio_for_diarization(
+                self.config.audio_path, tmp_dir
+            )
             duration = get_audio_duration(wav_path)
             self._report(progress_callback, "preprocessing", 1.0)
             logger.info("오디오 길이: %.1f분", duration / 60)
 
-            # 2. 화자 분리
+            # 2. 화자 분리 (공격적 정규화된 오디오 사용)
             self._report(progress_callback, "diarization", 0.0)
-            diarized = self._run_diarization(wav_path, progress_callback)
+            diarized = self._run_diarization(wav_path_diar, progress_callback)
             self._report(progress_callback, "diarization", 1.0)
 
             if not diarized:
@@ -231,15 +238,15 @@ class TranscriptionPipeline:
                 logger.warning("전사 결과가 없습니다.")
                 return "전사 결과가 없습니다. 오디오 파일을 확인해주세요.\n"
 
-            # 4. 후처리
+            # 4. 후처리 (교정 추적 시작)
+            correction_log = CorrectionLog()
             self._report(progress_callback, "postprocessing", 0.0)
-            result = self._postprocess(transcribed)
+            result = self._postprocess(transcribed, correction_log)
             self._report(progress_callback, "postprocessing", 1.0)
 
             # 4.5. LLM 후교정
             if self.config.enable_llm_correction:
                 self._report(progress_callback, "llm_correction", 0.0)
-                # 포맷팅 전에 화자 이름 미리 생성 (LLM에 전달용)
                 pre_speaker_names = assign_speaker_names(
                     result, user_map=self.config.speaker_map
                 )
@@ -253,6 +260,7 @@ class TranscriptionPipeline:
                     progress_callback=progress_callback,
                     api_key=self.config.api_key,
                     api_provider=self.config.api_provider,
+                    correction_log=correction_log,
                 )
                 self._report(progress_callback, "llm_correction", 1.0)
 
@@ -278,6 +286,27 @@ class TranscriptionPipeline:
                 self.config.output_path.write_text(output, encoding="utf-8")
                 logger.info("결과 저장: %s", self.config.output_path)
 
+                # 교정 이력 저장 (디버깅/감사용)
+                if correction_log.entries:
+                    import json
+                    log_path = self.config.output_path.with_suffix(".corrections.json")
+                    log_data = [
+                        {
+                            "stage": e.stage,
+                            "index": e.seg_index,
+                            "original": e.original_text,
+                            "corrected": e.corrected_text,
+                            "rule": e.rule_applied,
+                        }
+                        for e in correction_log.entries
+                    ]
+                    log_path.write_text(
+                        json.dumps(log_data, ensure_ascii=False, indent=2),
+                        encoding="utf-8",
+                    )
+                    summary = correction_log.summary()
+                    logger.info("교정 이력 저장: %s (%s)", log_path.name, summary)
+
             self._report(progress_callback, "done", 1.0)
             return output
 
@@ -287,10 +316,11 @@ class TranscriptionPipeline:
                 self._watchdog.stop()
             # 임시 파일 정리
             if tmp_dir and tmp_dir.exists():
-                import shutil
-
-                shutil.rmtree(tmp_dir, ignore_errors=True)
-                logger.debug("임시 디렉토리 정리: %s", tmp_dir)
+                try:
+                    shutil.rmtree(tmp_dir)
+                    logger.debug("임시 디렉토리 정리: %s", tmp_dir)
+                except Exception as e:
+                    logger.warning("임시 디렉토리 정리 실패 (수동 삭제 필요): %s - %s", tmp_dir, e)
 
     def _run_diarization(self, wav_path, progress_callback):
         """화자 분리를 수행하고 모델을 해제한다."""
@@ -328,6 +358,14 @@ class TranscriptionPipeline:
         """전사를 수행하고 모델을 해제한다."""
         from .transcription import Transcriber
 
+        # GPU 메모리 정리 (화자분리 후 잔여 메모리 해제)
+        import gc
+        import torch
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+            torch.cuda.synchronize()
+
         try:
             transcriber = Transcriber(
                 model_name=self.config.whisper_model,
@@ -344,43 +382,56 @@ class TranscriptionPipeline:
             else:
                 raise
 
-        # 향상된 프롬프트 구축
+        # 향상된 프롬프트 구축 (토크나이저로 정확한 토큰 수 제한)
+        whisper_tokenizer = getattr(transcriber.model, "hf_tokenizer", None)
         enhanced_prompt = build_enhanced_prompt(
             base_prompt=self.config.initial_prompt,
             domain_terms=self.config.domain_terms,
             language=self.config.language,
             meeting_context=self.config.meeting_context,
+            tokenizer=whisper_tokenizer,
         )
         if enhanced_prompt:
             logger.info("향상된 프롬프트: %s", enhanced_prompt[:100])
 
-        # 도메인 용어를 hotwords로 전달
-        hotwords = None
-        if self.config.domain_terms:
-            hotwords = " ".join(self.config.domain_terms)
+        # TranscriptionParams 구축
+        hotwords = " ".join(self.config.domain_terms) if self.config.domain_terms else None
+        tx_params = TranscriptionParams(
+            language=self.config.language,
+            initial_prompt=enhanced_prompt,
+            word_confidence_threshold=self.config.word_confidence_threshold,
+            speaker_merge_gap=self.config.speaker_merge_gap,
+            log_prob_threshold=self.config.log_prob_threshold,
+            compression_ratio_threshold=self.config.compression_ratio_threshold,
+            uncertain_threshold=self.config.uncertain_threshold,
+            condition_on_previous_text=self.config.condition_on_previous_text,
+            hotwords=hotwords,
+        )
 
         try:
             segments, low_conf_regions = transcriber.transcribe_full_audio(
-                wav_path,
-                diarized,
-                language=self.config.language,
-                initial_prompt=enhanced_prompt,
+                wav_path, diarized, params=tx_params,
                 progress_callback=progress_callback,
-                word_confidence_threshold=self.config.word_confidence_threshold,
-                speaker_merge_gap=self.config.speaker_merge_gap,
-                log_prob_threshold=self.config.log_prob_threshold,
-                compression_ratio_threshold=self.config.compression_ratio_threshold,
-                uncertain_threshold=self.config.uncertain_threshold,
-                condition_on_previous_text=self.config.condition_on_previous_text,
-                hotwords=hotwords,
             )
 
+            # 전사 실패 시 원본 오디오로 폴백
+            if not segments:
+                original_path = self.config.audio_path
+                logger.warning(
+                    "전처리된 WAV 전사 실패, 원본 오디오로 재시도: %s",
+                    original_path.name,
+                )
+                segments, low_conf_regions = transcriber.transcribe_full_audio(
+                    original_path, diarized, params=tx_params,
+                    progress_callback=progress_callback,
+                )
+
             # 갭 감지 + 재전사
-            gaps = self._detect_gaps(segments, min_gap=10.0)
+            gaps = self._detect_gaps(segments, min_gap=self.config.min_gap_duration)
             if gaps:
                 logger.info("큰 갭 %d개 감지됨, 재전사 시도", len(gaps))
                 recovered = self._retranscribe_gaps(
-                    transcriber, wav_path, diarized, gaps, enhanced_prompt,
+                    transcriber, wav_path, diarized, gaps, tx_params,
                 )
                 if recovered:
                     segments = self._merge_recovered(segments, recovered)
@@ -396,9 +447,21 @@ class TranscriptionPipeline:
                         "저신뢰 영역 갭 %d개 감지됨, 완화된 임계값으로 재전사",
                         len(filtered_gaps),
                     )
+                    # 완화된 파라미터로 재전사
+                    relaxed_params = TranscriptionParams(
+                        language=tx_params.language,
+                        initial_prompt=tx_params.initial_prompt,
+                        word_confidence_threshold=0.01,
+                        speaker_merge_gap=tx_params.speaker_merge_gap,
+                        log_prob_threshold=tx_params.log_prob_threshold,
+                        compression_ratio_threshold=tx_params.compression_ratio_threshold,
+                        uncertain_threshold=tx_params.uncertain_threshold,
+                        vad_filter=False,
+                        speaker_max_distance=60.0,
+                    )
                     recovered2 = self._retranscribe_gaps(
                         transcriber, wav_path, diarized, filtered_gaps,
-                        enhanced_prompt, relaxed=True,
+                        relaxed_params,
                     )
                     if recovered2:
                         segments = self._merge_recovered(segments, recovered2)
@@ -468,20 +531,23 @@ class TranscriptionPipeline:
 
         return gaps
 
-    def _retranscribe_gaps(self, transcriber, wav_path, diarized, gaps, prompt, relaxed=False):
+    def _retranscribe_gaps(self, transcriber, wav_path, diarized, gaps, tx_params):
         """갭 구간의 오디오를 추출하여 재전사한다."""
-        from .preprocessing import _find_ffmpeg
-
         all_recovered = []
-        ffmpeg_path = _find_ffmpeg()
+        ffmpeg_path = check_ffmpeg()
 
         for gap_start, gap_end, gap_duration in gaps:
+            # 유효성 검증: 유한한 양수인지 확인
+            if not (math.isfinite(gap_start) and math.isfinite(gap_end) and 0 <= gap_start < gap_end):
+                logger.warning("잘못된 갭 범위, 건너뜀: %.1f-%.1f", gap_start, gap_end)
+                continue
+
             # 전후 1초 마진 추가
             extract_start = max(0, gap_start - 1.0)
             extract_end = gap_end + 1.0
 
             # FFmpeg로 갭 구간 오디오 추출
-            tmp_gap_path = wav_path.parent / f"gap_{int(gap_start)}_{int(gap_end)}.wav"
+            tmp_gap_path = wav_path.parent / "gap_{:.2f}_{:.2f}.wav".format(gap_start, gap_end)
             cmd = [
                 ffmpeg_path,
                 "-i", str(wav_path),
@@ -519,9 +585,10 @@ class TranscriptionPipeline:
                     gap_start, gap_end,
                 )
                 # 전후 세그먼트에서 가장 가까운 화자를 추론
-                fallback_speaker = self._infer_gap_speaker(
-                    diarized, gap_start, gap_end
-                )
+                gap_mid = (gap_start + gap_end) / 2
+                fallback_speaker = find_nearest_speaker(
+                    gap_mid, diarized, prefer_before=True,
+                ) or "SPEAKER_UNKNOWN"
                 # 갭 전체를 단일 화자 구간으로 생성
                 gap_diarized = [
                     DiarizedSegment(
@@ -531,21 +598,21 @@ class TranscriptionPipeline:
                     )
                 ]
 
-            # 재전사 (갭 구간은 VAD 비활성화, 저신뢰 갭은 완화된 임계값 사용)
-            wc_threshold = 0.01 if relaxed else self.config.word_confidence_threshold
+            # 재전사 (갭 구간용 파라미터 — VAD 비활성화, 넓은 화자 거리)
+            gap_params = TranscriptionParams(
+                language=tx_params.language,
+                initial_prompt=tx_params.initial_prompt,
+                word_confidence_threshold=tx_params.word_confidence_threshold,
+                speaker_merge_gap=tx_params.speaker_merge_gap,
+                log_prob_threshold=tx_params.log_prob_threshold,
+                compression_ratio_threshold=tx_params.compression_ratio_threshold,
+                uncertain_threshold=tx_params.uncertain_threshold,
+                vad_filter=False,
+                speaker_max_distance=60.0,
+            )
             try:
                 gap_segments, _ = transcriber.transcribe_full_audio(
-                    tmp_gap_path,
-                    gap_diarized,
-                    language=self.config.language,
-                    initial_prompt=prompt,
-                    word_confidence_threshold=wc_threshold,
-                    speaker_merge_gap=self.config.speaker_merge_gap,
-                    log_prob_threshold=self.config.log_prob_threshold,
-                    compression_ratio_threshold=self.config.compression_ratio_threshold,
-                    uncertain_threshold=self.config.uncertain_threshold,
-                    vad_filter=False,
-                    speaker_max_distance=60.0,
+                    tmp_gap_path, gap_diarized, params=gap_params,
                 )
             except Exception as e:
                 logger.warning("갭 재전사 실패 (%.1f-%.1f): %s", gap_start, gap_end, e)
@@ -567,44 +634,6 @@ class TranscriptionPipeline:
         return all_recovered
 
     @staticmethod
-    def _infer_gap_speaker(
-        diarized: List[DiarizedSegment],
-        gap_start: float,
-        gap_end: float,
-    ) -> str:
-        """갭 전후의 화자분리 데이터에서 가장 가까운 화자를 추론한다."""
-        if not diarized:
-            return "SPEAKER_UNKNOWN"
-
-        # 갭 직전 화자
-        before_speaker = None
-        min_dist_before = float("inf")
-        # 갭 직후 화자
-        after_speaker = None
-        min_dist_after = float("inf")
-
-        for seg in diarized:
-            # 갭 이전 구간: seg.end <= gap_start
-            if seg.end <= gap_start:
-                dist = gap_start - seg.end
-                if dist < min_dist_before:
-                    min_dist_before = dist
-                    before_speaker = seg.speaker
-            # 갭 이후 구간: seg.start >= gap_end
-            if seg.start >= gap_end:
-                dist = seg.start - gap_end
-                if dist < min_dist_after:
-                    min_dist_after = dist
-                    after_speaker = seg.speaker
-
-        # 가장 가까운 화자 반환 (직전 우선)
-        if before_speaker:
-            return before_speaker
-        if after_speaker:
-            return after_speaker
-        return "SPEAKER_UNKNOWN"
-
-    @staticmethod
     def _merge_recovered(
         original: List[TranscribedSegment],
         recovered: List[TranscribedSegment],
@@ -615,7 +644,8 @@ class TranscriptionPipeline:
         return merged
 
     def _postprocess(
-        self, segments: List[TranscribedSegment]
+        self, segments: List[TranscribedSegment],
+        correction_log: CorrectionLog = None,
     ) -> List[TranscribedSegment]:
         """후처리: 정리, 환각제거, 반복제거, 교정, 겹침 마킹, 병합."""
         segments = cleanup_transcriptions(segments, language=self.config.language)
@@ -624,6 +654,7 @@ class TranscriptionPipeline:
         if self.config.domain_terms:
             segments = remove_hotword_hallucinations(
                 segments, hotwords=self.config.domain_terms,
+                correction_log=correction_log,
             )
 
         segments = remove_repeated_segments(segments)
@@ -647,7 +678,7 @@ class TranscriptionPipeline:
                         correction_map[k] = v
 
         if correction_map:
-            segments = apply_corrections(segments, correction_map)
+            segments = apply_corrections(segments, correction_map, correction_log)
 
         segments = mark_overlapping_transcriptions(segments)
         segments = merge_consecutive_segments(

@@ -11,29 +11,36 @@ from .config import DEFAULT_SAMPLE_RATE, SUPPORTED_FORMATS
 
 logger = logging.getLogger(__name__)
 
-_ffmpeg_path = ""
+_ffmpeg_path = None  # None=미탐색, ""=탐색했지만 없음, str=경로
+_ffmpeg_lock = __import__("threading").Lock()
 
 
 def _find_ffmpeg() -> str:
     """FFmpeg 경로를 찾는다. imageio-ffmpeg 패키지도 탐색."""
     global _ffmpeg_path
-    if _ffmpeg_path:
+    if _ffmpeg_path is not None:
         return _ffmpeg_path
+    with _ffmpeg_lock:
+        # double-checked locking
+        if _ffmpeg_path is not None:
+            return _ffmpeg_path
 
-    path = shutil.which("ffmpeg")
-    if path:
-        _ffmpeg_path = path
-        return path
-
-    # imageio-ffmpeg 패키지에서 번들된 ffmpeg 검색
-    try:
-        import imageio_ffmpeg
-        path = imageio_ffmpeg.get_ffmpeg_exe()
-        if path and os.path.isfile(path):
+        path = shutil.which("ffmpeg")
+        if path:
             _ffmpeg_path = path
             return path
-    except ImportError:
-        pass
+
+        # imageio-ffmpeg 패키지에서 번들된 ffmpeg 검색
+        try:
+            import imageio_ffmpeg
+            path = imageio_ffmpeg.get_ffmpeg_exe()
+            if path and os.path.isfile(path):
+                _ffmpeg_path = path
+                return path
+        except ImportError:
+            pass
+
+        _ffmpeg_path = ""
 
     return ""
 
@@ -71,34 +78,17 @@ def get_audio_duration(audio_path: Path) -> float:
         return frames / float(rate)
 
 
-def preprocess_audio(audio_path: Path, output_dir: Path) -> Path:
-    """
-    오디오 파일을 16kHz mono 16-bit WAV로 변환한다.
-    ffmpeg를 직접 subprocess로 호출하여 pydub/ffprobe 의존성을 제거.
-
-    Args:
-        audio_path: 원본 오디오 파일 경로
-        output_dir: 변환된 파일을 저장할 디렉토리
-
-    Returns:
-        변환된 WAV 파일 경로
-    """
+def _run_ffmpeg(audio_path: Path, output_path: Path, af_filter: str) -> Path:
+    """FFmpeg를 실행하여 오디오를 변환한다."""
     ffmpeg = check_ffmpeg()
-    validate_audio_file(audio_path)
 
-    logger.info("오디오 전처리 시작: %s", audio_path.name)
-
-    output_path = output_dir / "preprocessed.wav"
-
-    # ffmpeg로 직접 변환: mono, 16kHz, 16-bit PCM, 볼륨 정규화
-    # loudnorm은 긴 파일(1시간+)에서 메모리 부족 발생 가능 → volume 필터 사용
     cmd = [
         ffmpeg,
         "-i", str(audio_path),
         "-ac", "1",                    # mono
         "-ar", str(DEFAULT_SAMPLE_RATE),  # 16kHz
         "-sample_fmt", "s16",          # 16-bit
-        "-af", "volume=1.5",           # 볼륨 증폭 (loudnorm 대체, 메모리 안전)
+        "-af", af_filter,
         "-y",                          # 덮어쓰기
         str(output_path),
     ]
@@ -107,9 +97,9 @@ def preprocess_audio(audio_path: Path, output_dir: Path) -> Path:
 
     result = subprocess.run(
         cmd,
-        stdout=subprocess.PIPE,
+        stdout=subprocess.DEVNULL,
         stderr=subprocess.PIPE,
-        timeout=1800,  # 긴 파일 대비 30분 타임아웃
+        timeout=1800,
     )
 
     if result.returncode != 0:
@@ -118,6 +108,25 @@ def preprocess_audio(audio_path: Path, output_dir: Path) -> Path:
 
     if not output_path.exists():
         raise RuntimeError("FFmpeg 변환 결과 파일이 생성되지 않았습니다.")
+
+    return output_path
+
+
+def preprocess_audio(audio_path: Path, output_dir: Path) -> Path:
+    """
+    전사용 오디오 전처리: 16kHz mono 16-bit WAV + 경량 정규화.
+
+    Whisper는 자연스러운 음성 다이나믹에서 더 잘 동작하므로,
+    볼륨 정규화를 가볍게만 적용한다.
+    """
+    validate_audio_file(audio_path)
+    logger.info("오디오 전처리 시작 (전사용): %s", audio_path.name)
+
+    output_path = output_dir / "preprocessed.wav"
+
+    # 전사용: 경량 dynaudnorm만 적용 (자연스러운 음성 유지)
+    af_filter = "dynaudnorm=f=200:g=15:p=0.95:m=10"
+    _run_ffmpeg(audio_path, output_path, af_filter)
 
     # 노이즈 제거 (회의실 배경 소음 억제) - 긴 파일은 메모리 문제로 건너뜀
     duration_check = get_audio_duration(output_path)
@@ -130,7 +139,35 @@ def preprocess_audio(audio_path: Path, output_dir: Path) -> Path:
             logger.warning("노이즈 제거 실패, 원본 사용: %s", e)
 
     duration = get_audio_duration(output_path)
-    logger.info("전처리 완료: %.1f초 (%.1f분)", duration, duration / 60)
+    logger.info("전처리 완료 (전사용): %.1f초 (%.1f분)", duration, duration / 60)
+
+    return output_path
+
+
+def preprocess_audio_for_diarization(audio_path: Path, output_dir: Path) -> Path:
+    """
+    화자분리용 오디오 전처리: 공격적 볼륨 정규화.
+
+    화자 간 볼륨 차이를 최대한 줄여 pyannote의 화자 분리 정확도를 높인다.
+    compressor + dynaudnorm 다단계 필터 체인 적용.
+    """
+    validate_audio_file(audio_path)
+    logger.info("오디오 전처리 시작 (화자분리용): %s", audio_path.name)
+
+    output_path = output_dir / "preprocessed_diar.wav"
+
+    # 화자분리용: 공격적 압축 + 정규화
+    # 1) compand: 큰 소리 강하게 억제, 작은 소리 크게 증폭
+    # 2) dynaudnorm: 프레임 단위 정규화 (짧은 프레임, 넓은 가우시안, 높은 max gain)
+    af_filter = (
+        "compand=attacks=0.005:decays=0.2"
+        ":points=-80/-80|-45/-20|-27/-10|0/-5:gain=8,"
+        "dynaudnorm=f=100:g=51:p=0.95:m=20"
+    )
+    _run_ffmpeg(audio_path, output_path, af_filter)
+
+    duration = get_audio_duration(output_path)
+    logger.info("전처리 완료 (화자분리용): %.1f초 (%.1f분)", duration, duration / 60)
 
     return output_path
 
@@ -143,9 +180,6 @@ def _apply_noise_reduction(wav_path: Path) -> Path:
     except ImportError:
         logger.debug("noisereduce 미설치, 노이즈 제거 건너뜀")
         return wav_path
-
-    import wave
-    import struct
 
     # WAV 파일 읽기
     with wave.open(str(wav_path), "r") as wf:

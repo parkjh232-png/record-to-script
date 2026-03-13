@@ -2,6 +2,7 @@
 
 import logging
 import re
+import shutil
 import subprocess
 import tempfile
 import unicodedata
@@ -12,7 +13,8 @@ from typing import Callable, List, Optional, Tuple
 
 import torch
 
-from .config import DEFAULT_SAMPLE_RATE, DiarizedSegment, TranscribedSegment, WHISPER_MODEL_MAP
+from .config import DEFAULT_SAMPLE_RATE, DiarizedSegment, TranscribedSegment, TranscriptionParams, WHISPER_MODEL_MAP
+from .utils import find_nearest_speaker, log_fallback
 
 # 긴 오디오 분할 기준 (초) - 30분
 _CHUNK_DURATION_SEC = 1800
@@ -36,6 +38,10 @@ _HALLUCINATION_PATTERNS = [
 
 # Whisper 내부 토큰이 텍스트에 누출되는 패턴
 _WHISPER_TOKEN_RE = re.compile(r"<\|[a-z]{2}\|>|<\|[a-z_]+\|>")
+
+# 환각 감지용 정규식: 같은 글자 5회+ 연속, 같은 음절(2~3자) 5회+ 반복
+_HALLUCINATION_CHAR_RE = re.compile(r"(.)\1{4,}")
+_HALLUCINATION_SYLLABLE_RE = re.compile(r"(.{2,3})\1{4,}")
 
 # 외국어 문자 범위 (한국어/영어가 아닌 문자 감지용)
 _FOREIGN_SCRIPT_RE = re.compile(
@@ -87,9 +93,11 @@ class Transcriber:
         self,
         audio_path: Path,
         segments: List[DiarizedSegment],
+        params: TranscriptionParams = None,
+        progress_callback: Optional[Callable[[str, float], None]] = None,
+        # 개별 파라미터는 하위호환용 (params 미지정 시 사용)
         language: Optional[str] = None,
         initial_prompt: Optional[str] = None,
-        progress_callback: Optional[Callable[[str, float], None]] = None,
         word_confidence_threshold: float = 0.10,
         speaker_merge_gap: float = 0.8,
         log_prob_threshold: Optional[float] = None,
@@ -106,6 +114,20 @@ class Transcriber:
         Returns:
             (전사 세그먼트 리스트, 저신뢰 영역 리스트)
         """
+        # params 객체가 있으면 개별 파라미터를 덮어씀
+        if params is not None:
+            language = params.language
+            initial_prompt = params.initial_prompt
+            word_confidence_threshold = params.word_confidence_threshold
+            speaker_merge_gap = params.speaker_merge_gap
+            log_prob_threshold = params.log_prob_threshold
+            compression_ratio_threshold = params.compression_ratio_threshold
+            uncertain_threshold = params.uncertain_threshold
+            vad_filter = params.vad_filter
+            speaker_max_distance = params.speaker_max_distance
+            condition_on_previous_text = params.condition_on_previous_text
+            hotwords = params.hotwords
+
         logger.info("전체 오디오 전사 시작 (faster-whisper)")
 
         if progress_callback:
@@ -232,16 +254,8 @@ class Transcriber:
         Returns:
             (단어 리스트, 저신뢰 영역 리스트, 감지된 언어 코드)
         """
-        import shutil
-
-        # FFmpeg 경로 찾기
-        ffmpeg_path = shutil.which("ffmpeg")
-        if not ffmpeg_path:
-            try:
-                import imageio_ffmpeg
-                ffmpeg_path = imageio_ffmpeg.get_ffmpeg_exe()
-            except ImportError:
-                raise RuntimeError("FFmpeg를 찾을 수 없습니다.")
+        from .preprocessing import check_ffmpeg
+        ffmpeg_path = check_ffmpeg()
 
         # 청크 분할
         chunk_overlap = 5  # 5초 오버랩 (경계 단어 누락 방지)
@@ -280,7 +294,13 @@ class Transcriber:
                     "-sample_fmt", "s16",
                     str(chunk_path),
                 ]
-                subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=120)
+                result = subprocess.run(
+                    cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=120,
+                )
+                if result.returncode != 0:
+                    stderr_msg = result.stderr.decode("utf-8", errors="replace")[:200]
+                    logger.warning("청크 %d FFmpeg 실패 (rc=%d): %s", i, result.returncode, stderr_msg)
+                    continue
 
                 if not chunk_path.exists():
                     logger.warning("청크 %d 생성 실패, 건너뜀", i)
@@ -313,9 +333,11 @@ class Transcriber:
 
                 # 오버랩 영역의 중복 단어 제거
                 if i > 0 and all_words:
-                    overlap_boundary = start_sec + chunk_overlap
-                    # 새 청크에서 오버랩 구간 이전의 단어 제거
-                    words = [w for w in words if w["start"] >= start_sec + chunk_overlap / 2]
+                    overlap_midpoint = start_sec + chunk_overlap / 2
+                    # 이전 청크에서 오버랩 중간 이후 단어 제거
+                    all_words = [w for w in all_words if w["start"] < overlap_midpoint]
+                    # 새 청크에서 오버랩 중간 이전 단어 제거
+                    words = [w for w in words if w["start"] >= overlap_midpoint]
 
                 all_words.extend(words)
                 all_low_conf.extend(low_conf)
@@ -328,8 +350,7 @@ class Transcriber:
 
         finally:
             # 임시 디렉토리 정리
-            import shutil as _shutil
-            _shutil.rmtree(tmpdir, ignore_errors=True)
+            shutil.rmtree(tmpdir, ignore_errors=True)
 
         # 타임스탬프 기준으로 정렬
         all_words.sort(key=lambda w: w["start"])
@@ -388,7 +409,21 @@ class Transcriber:
         """whisper 세그먼트에서 단어를 수집한다."""
         transcribed_words = []
         low_conf_regions = []
-        seg_list = list(whisper_segments)
+
+        # 세그먼트를 하나씩 소비하며 개별 오류를 처리
+        # faster-whisper의 generator는 특정 세그먼트에서 오류를 발생시킬 수 있음
+        # (예: "The maximum decoding length must be > 0")
+        seg_list = []
+        seg_iter = iter(whisper_segments)
+        while True:
+            try:
+                seg = next(seg_iter)
+                seg_list.append(seg)
+            except StopIteration:
+                break
+            except (ValueError, RuntimeError) as e:
+                logger.warning("Whisper 세그먼트 전사 중 오류 (건너뜀): %s", e)
+                continue
 
         if progress_callback:
             progress_callback("transcription", 0.5)
@@ -448,7 +483,7 @@ class Transcriber:
             logger.info("강제 정렬 완료: %d개 단어 타임스탬프 보정됨", len(refined))
             return refined
         except Exception as e:
-            logger.warning("강제 정렬 실패, 원본 타임스탬프 유지: %s", e)
+            log_fallback(logger, "강제 정렬", e)
             return words
 
     def _assign_speakers(
@@ -468,7 +503,31 @@ class Transcriber:
         # 각 단어의 중간점을 기준으로 화자를 할당
         for word in words:
             word_mid = (word["start"] + word["end"]) / 2
-            word["speaker"] = self._find_speaker(word_mid, diarized, speaker_max_distance)
+            word["speaker"] = find_nearest_speaker(word_mid, diarized, max_distance=speaker_max_distance)
+
+        def _try_append_segment(start, end, speaker, text_parts, probs):
+            """구간을 검증하고 결과 리스트에 추가한다."""
+            text = "".join(text_parts).strip()
+            text = self._clean_text(text)
+            if not text or not speaker or self._is_hallucination(text) or self._is_foreign_script(text):
+                return
+            seg_dur = end - start
+            if seg_dur > 0:
+                cps = len(text.replace(" ", "")) / seg_dur
+                if cps > 20:
+                    logger.warning(
+                        "비정상 발화속도 (%.1f자/초), 환각 제거: '%s'",
+                        cps, text[:50],
+                    )
+                    return
+            avg_prob = sum(probs) / len(probs) if probs else 1.0
+            results.append(TranscribedSegment(
+                start=start,
+                end=end,
+                speaker=speaker,
+                text=text,
+                is_uncertain=avg_prob < uncertain_threshold,
+            ))
 
         # 연속된 같은 화자의 단어들을 하나의 구간으로 병합
         current_speaker = words[0]["speaker"]
@@ -486,20 +545,10 @@ class Transcriber:
                 current_text_parts.append(word["text"])
                 current_probs.append(word["probability"])
             else:
-                # 현재 구간 저장
-                text = "".join(current_text_parts).strip()
-                text = self._clean_text(text)
-
-                if text and current_speaker and not self._is_hallucination(text) and not self._is_foreign_script(text):
-                    avg_prob = sum(current_probs) / len(current_probs) if current_probs else 1.0
-                    results.append(TranscribedSegment(
-                        start=current_start,
-                        end=current_end,
-                        speaker=current_speaker,
-                        text=text,
-                        is_uncertain=avg_prob < uncertain_threshold,
-                    ))
-
+                _try_append_segment(
+                    current_start, current_end, current_speaker,
+                    current_text_parts, current_probs,
+                )
                 # 새 구간 시작
                 current_speaker = word["speaker"]
                 current_start = word["start"]
@@ -508,42 +557,12 @@ class Transcriber:
                 current_probs = [word["probability"]]
 
         # 마지막 구간 저장
-        text = "".join(current_text_parts).strip()
-        text = self._clean_text(text)
-        if text and current_speaker and not self._is_hallucination(text) and not self._is_foreign_script(text):
-            avg_prob = sum(current_probs) / len(current_probs) if current_probs else 1.0
-            results.append(TranscribedSegment(
-                start=current_start,
-                end=current_end,
-                speaker=current_speaker,
-                text=text,
-                is_uncertain=avg_prob < uncertain_threshold,
-            ))
+        _try_append_segment(
+            current_start, current_end, current_speaker,
+            current_text_parts, current_probs,
+        )
 
         return results
-
-    @staticmethod
-    def _find_speaker(
-        time_point: float,
-        segments: List[DiarizedSegment],
-        max_distance: float = 2.0,
-    ) -> Optional[str]:
-        """주어진 시점에 해당하는 화자를 찾는다."""
-        for seg in segments:
-            if seg.start <= time_point <= seg.end:
-                return seg.speaker
-        # 정확히 겹치는 구간이 없으면 가장 가까운 구간의 화자
-        min_dist = float("inf")
-        closest_speaker = None
-        for seg in segments:
-            dist = min(abs(seg.start - time_point), abs(seg.end - time_point))
-            if dist < min_dist:
-                min_dist = dist
-                closest_speaker = seg.speaker
-        # max_distance 이상 떨어져 있으면 None
-        if min_dist > max_distance:
-            return None
-        return closest_speaker
 
     @staticmethod
     def _clean_text(text: str) -> str:
@@ -554,7 +573,7 @@ class Transcriber:
             cat = unicodedata.category(ch)
             if cat.startswith(("L", "N", "Z", "P")):
                 cleaned.append(ch)
-            elif cat.startswith("S") and ch in ".,!?·…-–—''\"\"":
+            elif cat.startswith("S") and ch in "·…–—":
                 cleaned.append(ch)
             elif ch in " \t":
                 cleaned.append(ch)
@@ -571,6 +590,15 @@ class Transcriber:
         stripped = text.replace(" ", "")
         if len(stripped) >= 4 and len(set(stripped)) <= 2:
             return True
+
+        # 같은 글자 5회+ 연속 반복 (예: 하하하하하, ㅋㅋㅋㅋㅋ)
+        if _HALLUCINATION_CHAR_RE.search(stripped):
+            return True
+
+        # 같은 음절(2~3자) 패턴 5회+ 반복 (예: 아니아니아니아니아니)
+        if _HALLUCINATION_SYLLABLE_RE.search(stripped):
+            return True
+
         words = text.split()
         if len(words) >= 4:
             word_counts = Counter(w.lower() for w in words)
@@ -579,6 +607,14 @@ class Transcriber:
             repeat_threshold = max(4, len(words) * 0.5)
             if most_common_count >= repeat_threshold:
                 return True
+
+        # 단일 글자가 전체 텍스트의 70% 이상 차지
+        if len(stripped) >= 4:
+            char_counts = Counter(stripped)
+            _, top_count = char_counts.most_common(1)[0]
+            if top_count / len(stripped) >= 0.7:
+                return True
+
         if len(stripped) <= 2 and not any(
             "\uAC00" <= ch <= "\uD7A3" for ch in stripped
         ):

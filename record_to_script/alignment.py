@@ -5,7 +5,8 @@ import re
 from collections import Counter, defaultdict
 from typing import Dict, List, Optional, Set, Tuple
 
-from .config import DiarizedSegment, TranscribedSegment
+from .config import CorrectionLog, DiarizedSegment, TranscribedSegment
+from .utils import find_nearest_speaker
 
 logger = logging.getLogger(__name__)
 
@@ -78,16 +79,24 @@ def mark_overlapping_transcriptions(
 
     sorted_segs = sorted(segments, key=lambda s: s.start)
 
+    overlap_indices = set()
     for i in range(len(sorted_segs) - 1):
         curr = sorted_segs[i]
         next_seg = sorted_segs[i + 1]
 
         # 현재 구간의 끝이 다음 구간의 시작보다 뒤라면 겹침
         if curr.end > next_seg.start and curr.speaker != next_seg.speaker:
-            curr.is_overlap = True
-            next_seg.is_overlap = True
+            overlap_indices.add(i)
+            overlap_indices.add(i + 1)
 
-    return sorted_segs
+    return [
+        TranscribedSegment(
+            start=seg.start, end=seg.end, speaker=seg.speaker,
+            text=seg.text, is_overlap=True if i in overlap_indices else seg.is_overlap,
+            is_uncertain=seg.is_uncertain,
+        ) if i in overlap_indices else seg
+        for i, seg in enumerate(sorted_segs)
+    ]
 
 
 def merge_consecutive_segments(
@@ -303,6 +312,7 @@ def remove_hotword_hallucinations(
     hotwords: Optional[List[str]] = None,
     max_word_count: int = 3,
     min_hallucination_count: int = 5,
+    correction_log: CorrectionLog = None,
 ) -> List[TranscribedSegment]:
     """
     hotwords가 단독/짧은 세그먼트로 반복 출현하는 환각을 제거한다.
@@ -372,7 +382,7 @@ def remove_hotword_hallucinations(
     # 3단계: 환각 세그먼트 제거
     result = []
     removed = 0
-    for seg in segments:
+    for i, seg in enumerate(segments):
         text = seg.text.strip()
         words = text.split()
 
@@ -380,6 +390,8 @@ def remove_hotword_hallucinations(
             key = text.strip().lower()
             if key in hallucination_patterns:
                 removed += 1
+                if correction_log:
+                    correction_log.add("hotword", i, text, "", key)
                 logger.debug("hotword 환각 제거: '%s' @ %.1fs", text, seg.start)
                 continue
 
@@ -491,18 +503,5 @@ def _find_nearest_major_speaker(
     major_segments: List[DiarizedSegment],
 ) -> Optional[str]:
     """주어진 세그먼트에 시간적으로 가장 가까운 주요 화자를 찾는다."""
-    if not major_segments:
-        return None
-
     seg_mid = (seg.start + seg.end) / 2
-    min_dist = float("inf")
-    nearest = None
-
-    for ms in major_segments:
-        ms_mid = (ms.start + ms.end) / 2
-        dist = abs(seg_mid - ms_mid)
-        if dist < min_dist:
-            min_dist = dist
-            nearest = ms.speaker
-
-    return nearest
+    return find_nearest_speaker(seg_mid, major_segments)

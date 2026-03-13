@@ -9,7 +9,9 @@ import time
 from pathlib import Path
 
 from .config import OUTPUT_FORMATS, PipelineConfig, SUPPORTED_FORMATS, WHISPER_MODELS
-from .llm_correction import _read_api_key_file
+from .llm_correction import read_api_key_file
+
+logger = logging.getLogger(__name__)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -204,7 +206,7 @@ def _setup_api_key(args) -> tuple:
         return True, None, None
 
     # API key.txt 파일 확인
-    file_key, file_provider = _read_api_key_file()
+    file_key, file_provider = read_api_key_file()
     if file_key and file_provider:
         provider_name = "Anthropic" if file_provider == "anthropic" else "OpenAI"
         print(f"  [OK] API key.txt 파일 감지 ({provider_name}) → LLM 교정 활성화")
@@ -236,7 +238,9 @@ def _setup_api_key(args) -> tuple:
     elif choice == "2":
         key = getpass.getpass("  OpenAI API Key (입력 시 표시되지 않음): ").strip()
         if key:
-            if not key.startswith("sk-"):
+            if key.startswith("sk-ant-"):
+                print("  [!] Anthropic API 키로 보입니다. OpenAI 키를 입력해주세요.")
+            elif not key.startswith("sk-"):
                 print("  [!] OpenAI API 키는 보통 'sk-'로 시작합니다. 키를 확인해주세요.")
                 retry = _prompt("그래도 이 키를 사용할까요? (Y/n)", "n")
                 if retry.lower() not in ("y", "yes"):
@@ -559,11 +563,15 @@ def _parse_terms_file(file_path: Path) -> dict:
 
     try:
         text = file_path.read_text(encoding="utf-8")
-    except Exception:
+    except UnicodeDecodeError:
         try:
             text = file_path.read_text(encoding="cp949")
-        except Exception:
+        except (UnicodeDecodeError, OSError) as e:
+            logger.warning("용어 파일 읽기 실패 (%s): %s", file_path.name, e)
             return result
+    except OSError as e:
+        logger.warning("용어 파일 열기 실패 (%s): %s", file_path.name, e)
+        return result
 
     current_section = "terms"  # 기본 섹션
     _SECTION_MAP = {
@@ -688,22 +696,28 @@ def _read_terms_desc(file_path: Path) -> str:
             first_line = f.readline().strip()
         if first_line.startswith("#"):
             return first_line.lstrip("#").strip()
-    except Exception:
+    except OSError:
         pass
     return ""
 
 
-def _parse_speaker_map(raw: str) -> dict:
-    """'Speaker1=이준수,Speaker2=김태호' 형식을 dict로 파싱한다."""
+def _parse_key_value_pairs(raw: str, separator: str = "=") -> list:
+    """'key=value,key=value' 형식을 [(key, value), ...] 리스트로 파싱한다."""
     if not raw:
-        return {}
-    result = {}
+        return []
+    pairs = []
     for pair in raw.split(","):
         pair = pair.strip()
-        if "=" in pair:
-            key, value = pair.split("=", 1)
-            result[key.strip()] = value.strip()
-    return result
+        if separator not in pair:
+            continue
+        key, value = pair.split(separator, 1)
+        pairs.append((key.strip(), value.strip()))
+    return pairs
+
+
+def _parse_speaker_map(raw: str) -> dict:
+    """'Speaker1=이준수,Speaker2=김태호' 형식을 dict로 파싱한다."""
+    return dict(_parse_key_value_pairs(raw))
 
 
 def _parse_speaker_with_titles(raw: str) -> tuple:
@@ -711,20 +725,11 @@ def _parse_speaker_with_titles(raw: str) -> tuple:
 
     Returns:
         (speaker_map, speaker_titles) 튜플
-        speaker_map: {"Speaker1": "이준수", ...}
-        speaker_titles: {"이준수": "팀장", ...}
     """
-    if not raw:
-        return {}, {}
+    pairs = _parse_key_value_pairs(raw)
     speaker_map = {}
     speaker_titles = {}
-    for pair in raw.split(","):
-        pair = pair.strip()
-        if "=" not in pair:
-            continue
-        key, value = pair.split("=", 1)
-        key = key.strip()
-        value = value.strip()
+    for key, value in pairs:
         if "/" in value:
             name, title = value.split("/", 1)
             name, title = name.strip(), title.strip()
@@ -742,6 +747,18 @@ def _direct_setup(args) -> PipelineConfig:
         print("오류: 오디오 파일을 지정해주세요.", file=sys.stderr)
         sys.exit(1)
 
+    audio_path = Path(args.audio) if not isinstance(args.audio, Path) else args.audio
+    if not audio_path.exists():
+        print("오류: 오디오 파일을 찾을 수 없습니다: %s" % audio_path, file=sys.stderr)
+        sys.exit(1)
+    if audio_path.suffix.lower() not in SUPPORTED_FORMATS:
+        print(
+            "오류: 지원하지 않는 파일 형식입니다: %s\n지원 형식: %s"
+            % (audio_path.suffix, ", ".join(sorted(SUPPORTED_FORMATS))),
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
     output_path = args.output
     if not output_path:
         output_path = args.audio.with_name(
@@ -757,7 +774,7 @@ def _direct_setup(args) -> PipelineConfig:
     api_key = None
     api_provider = None
     if not args.no_llm and not os.environ.get("ANTHROPIC_API_KEY") and not os.environ.get("OPENAI_API_KEY"):
-        api_key, api_provider = _read_api_key_file()
+        api_key, api_provider = read_api_key_file()
 
     # 용어 파일 로딩 (지정된 파일 + common 자동 병합)
     selected_files = []
@@ -849,7 +866,7 @@ def _format_elapsed(seconds: float) -> str:
     return f"{m}분 {s}초"
 
 
-def main():
+def main() -> None:
     parser = build_parser()
     args = parser.parse_args()
 
@@ -891,7 +908,7 @@ def main():
 
     try:
         pipeline = TranscriptionPipeline(config)
-        result = pipeline.run(
+        pipeline.run(
             progress_callback=_progress_reporter,
             stall_callback=_stall_handler,
         )

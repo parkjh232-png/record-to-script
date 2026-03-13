@@ -4,10 +4,11 @@ import json
 import logging
 import os
 import re
+import time
 from pathlib import Path
 from typing import Dict, List, Optional
 
-from .config import TranscribedSegment
+from .config import CorrectionLog, TranscribedSegment
 
 logger = logging.getLogger(__name__)
 
@@ -17,14 +18,21 @@ _CHUNK_SIZE = 30
 _OVERLAP = 3
 
 
-def _read_api_key_file() -> tuple:
+def read_api_key_file() -> tuple:
     """프로젝트 디렉토리의 'API key.txt' 파일에서 API 키를 읽는다.
 
     Returns:
         (api_key, api_provider) 튜플. 파일이 없거나 읽기 실패 시 (None, None).
     """
-    key_file = Path(__file__).parent.parent / "API key.txt"
+    project_root = Path(__file__).parent.parent.resolve()
+    key_file = project_root / "API key.txt"
     if not key_file.exists():
+        return (None, None)
+    # symlink 안전 검사: 실제 경로가 프로젝트 내에 있는지 확인
+    try:
+        key_file.resolve().relative_to(project_root)
+    except ValueError:
+        logger.warning("API key.txt가 프로젝트 외부를 가리킵니다. 무시합니다.")
         return (None, None)
 
     try:
@@ -97,7 +105,7 @@ def _get_api_client(api_key: str = None, api_provider: str = None):
             logger.warning("openai 패키지 미설치. pip install openai")
 
     # 3) API key.txt 파일
-    file_key, file_provider = _read_api_key_file()
+    file_key, file_provider = read_api_key_file()
     if file_key and file_provider:
         if file_provider == "anthropic":
             try:
@@ -138,6 +146,8 @@ def _build_system_prompt(
    - 문장 끝에 적절한 종결부호 추가
    - 나열/접속 위치에 쉼표 추가
 3. **환각/노이즈 제거**: STT가 생성한 의미 없는 외국어, 반복, 노이즈 텍스트 제거
+   - 같은 글자나 음절이 비정상적으로 반복되는 패턴 (예: "하하하하하하하", "네네네네네") → [REMOVE]
+   - 문맥과 전혀 무관한 의미 없는 텍스트 → [REMOVE]
    - 빈 발화가 되면 해당 줄을 [REMOVE]로 표시
 4. **자연스러운 문장 정리**: 지나치게 파편화된 발화를 자연스럽게 정리
    - 단, 원래 발화의 의미와 뉘앙스를 절대 변경하지 않음
@@ -149,6 +159,12 @@ def _build_system_prompt(
    - 문맥상 특정 인물을 지칭하는 것이 명확하면 교정
 6. **화자 라벨 유지**: 화자 이름/번호는 절대 변경하지 않음
 7. **타임스탬프 유지**: 시간 정보는 절대 변경하지 않음
+8. **도메인 용어 보수적 적용**: 도메인 용어 목록의 단어로 교정할 때는 음운적 유사성과
+   문맥적 적합성이 **모두** 충족될 때만 적용하세요. 일상 대화 표현을 전문용어로
+   변환하는 것은 오교정입니다.
+   - 올바른 교정 예: "혈규" → "혈구" (세포 관찰 논의 중, 음운 유사 + 문맥 일치)
+   - 잘못된 교정 예: "하고" → "혈구" (문맥 불일치, 절대 금지)
+   - 확신이 없으면 원본 텍스트를 유지하세요.
 
 ## 출력 형식
 
@@ -163,7 +179,7 @@ def _build_system_prompt(
 
     if domain_terms:
         terms_str = ", ".join(domain_terms)
-        prompt += f"\n\n## 도메인 전문용어 (반드시 이 표기를 사용)\n{terms_str}"
+        prompt += f"\n\n## 도메인 전문용어 참고 목록 (음운+문맥 일치 시에만 교정)\n{terms_str}"
 
     if speaker_names:
         # 직책 정보가 있으면 이름과 함께 표시
@@ -212,50 +228,131 @@ def _parse_llm_response(
     response_text: str,
     original_segments: List[TranscribedSegment],
 ) -> List[TranscribedSegment]:
-    """LLM 응답을 파싱하여 교정된 세그먼트 리스트로 변환한다."""
+    """LLM 응답을 파싱하여 교정된 세그먼트 리스트로 변환한다.
+
+    타임스탬프 매칭을 통해 원본 세그먼트와 정확히 대응시킨다.
+    매칭 실패 시 원본을 유지하여 데이터 손실을 방지한다.
+    """
     lines = [l.strip() for l in response_text.strip().split("\n") if l.strip()]
 
-    corrected = []
-    # 원본 세그먼트와 1:1 매칭 시도
-    seg_idx = 0
-    for line in lines:
-        if seg_idx >= len(original_segments):
-            break
+    # 타임스탬프 → 원본 인덱스 매핑 구축 (빠른 매칭용)
+    ts_pattern = re.compile(r"\[([\d:.]+)\s*→\s*([\d:.]+)\]\s*([^:]+):\s*(.+)")
 
-        if line == "[REMOVE]":
-            seg_idx += 1
+    # 원본 세그먼트를 결과에 복사 (기본값: 원본 유지)
+    corrected = list(original_segments)
+    matched_count = 0
+
+    for line in lines:
+        if not line:
             continue
 
-        # 타임스탬프 + 화자 + 텍스트 패턴 매칭
-        match = re.match(
-            r"\[[\d:]+\s*→\s*[\d:]+\]\s*([^:]+):\s*(.+)",
-            line,
-        )
-        if match:
-            text = match.group(2).strip()
-            if text and text != "[REMOVE]":
-                orig = original_segments[seg_idx]
-                corrected.append(TranscribedSegment(
-                    start=orig.start,
-                    end=orig.end,
-                    speaker=orig.speaker,
-                    text=text,
-                    is_overlap=orig.is_overlap,
-                    is_uncertain=False,  # LLM 교정 후에는 uncertain 해제
-                ))
-            seg_idx += 1
-        else:
-            # 패턴 매칭 실패 시 원본 유지
-            if seg_idx < len(original_segments):
-                corrected.append(original_segments[seg_idx])
-                seg_idx += 1
+        match = ts_pattern.match(line)
+        if not match:
+            continue
 
-    # 매칭 안 된 나머지 원본 세그먼트 추가
-    while seg_idx < len(original_segments):
-        corrected.append(original_segments[seg_idx])
-        seg_idx += 1
+        ts_start_str = match.group(1)
+        ts_end_str = match.group(2)
+        text = match.group(4).strip()
+
+        # 타임스탬프로 원본 세그먼트 매칭
+        best_idx = _find_matching_segment(ts_start_str, ts_end_str, original_segments)
+        if best_idx is None:
+            continue
+
+        if text == "[REMOVE]" or not text:
+            # REMOVE 마커: 빈 텍스트로 설정 (후처리에서 제거)
+            corrected[best_idx] = TranscribedSegment(
+                start=original_segments[best_idx].start,
+                end=original_segments[best_idx].end,
+                speaker=original_segments[best_idx].speaker,
+                text="",
+                is_overlap=original_segments[best_idx].is_overlap,
+                is_uncertain=False,
+            )
+        else:
+            orig = original_segments[best_idx]
+            corrected[best_idx] = TranscribedSegment(
+                start=orig.start,
+                end=orig.end,
+                speaker=orig.speaker,
+                text=text,
+                is_overlap=orig.is_overlap,
+                is_uncertain=False,
+            )
+        matched_count += 1
+
+    # 빈 텍스트 세그먼트 제거 ([REMOVE] 처리)
+    corrected = [s for s in corrected if s.text]
+
+    if matched_count == 0 and lines:
+        logger.warning(
+            "LLM 응답에서 타임스탬프 매칭 실패 (%d줄), 원본 유지", len(lines),
+        )
+        return list(original_segments)
 
     return corrected
+
+
+def _find_matching_segment(
+    ts_start_str: str,
+    ts_end_str: str,
+    segments: List[TranscribedSegment],
+) -> Optional[int]:
+    """타임스탬프 문자열로 가장 잘 매칭되는 세그먼트 인덱스를 반환한다."""
+    try:
+        ts_start = _parse_timestamp(ts_start_str)
+        ts_end = _parse_timestamp(ts_end_str)
+    except ValueError:
+        return None
+
+    best_idx = None
+    best_dist = float("inf")
+    for i, seg in enumerate(segments):
+        dist = abs(seg.start - ts_start) + abs(seg.end - ts_end)
+        if dist < best_dist:
+            best_dist = dist
+            best_idx = i
+
+    # 2초 이내 매칭만 허용
+    if best_dist > 2.0:
+        return None
+    return best_idx
+
+
+def _parse_timestamp(ts: str) -> float:
+    """'MM:SS' 또는 'HH:MM:SS' 형식 타임스탬프를 초 단위로 변환."""
+    parts = ts.strip().split(":")
+    if len(parts) == 2:
+        return int(parts[0]) * 60 + float(parts[1])
+    elif len(parts) == 3:
+        return int(parts[0]) * 3600 + int(parts[1]) * 60 + float(parts[2])
+    raise ValueError("Invalid timestamp: %s" % ts)
+
+
+_MAX_RETRIES = 3
+_RETRY_BASE_DELAY = 2.0  # 초 (지수 백오프: 2, 4, 8초)
+
+
+def _call_with_retry(call_fn, *args, max_retries: int = _MAX_RETRIES) -> str:
+    """API 호출을 재시도 로직과 함께 실행한다 (지수 백오프)."""
+    last_error = None
+    for attempt in range(max_retries + 1):
+        try:
+            return call_fn(*args)
+        except Exception as e:
+            last_error = e
+            error_msg = str(e).lower()
+            # 인증 오류, 잘못된 요청 등은 재시도 무의미
+            if any(kw in error_msg for kw in ["auth", "401", "403", "invalid", "key"]):
+                raise
+            if attempt < max_retries:
+                delay = _RETRY_BASE_DELAY * (2 ** attempt)
+                logger.warning(
+                    "API 호출 실패 (시도 %d/%d), %.0f초 후 재시도: %s",
+                    attempt + 1, max_retries + 1, delay, e,
+                )
+                time.sleep(delay)
+    raise last_error
 
 
 def _call_anthropic(client, system_prompt: str, user_text: str) -> str:
@@ -285,6 +382,44 @@ def _call_openai(client, system_prompt: str, user_text: str) -> str:
     return response.choices[0].message.content
 
 
+def _filter_relevant_terms(
+    segments: List[TranscribedSegment],
+    domain_terms: List[str],
+    max_terms: int = 80,
+) -> List[str]:
+    """전사 텍스트에 실제 관련 있는 도메인 용어만 필터링한다."""
+    # 전사 텍스트 전체를 하나로 합침
+    all_text = " ".join(seg.text for seg in segments).lower()
+
+    scored = []
+    for term in domain_terms:
+        term_lower = term.lower()
+        # 정확히 포함되면 높은 점수
+        if term_lower in all_text:
+            scored.append((term, 10))
+            continue
+        # 한국어 용어: 첫 2글자가 텍스트에 포함되면 부분 매칭
+        if len(term) >= 2 and term_lower[:2] in all_text:
+            scored.append((term, 5))
+            continue
+        # 짧은 용어(<=3자)나 영어 약어: 오교정 위험이 있으므로 중간 점수
+        if len(term) <= 3 or term.isupper() or term.isascii():
+            scored.append((term, 3))
+            continue
+        # 나머지는 낮은 점수
+        scored.append((term, 1))
+
+    # 점수 내림차순 정렬 후 상위 max_terms개 반환
+    scored.sort(key=lambda x: -x[1])
+    result = [t for t, _ in scored[:max_terms]]
+    if len(domain_terms) > len(result):
+        logger.info(
+            "도메인 용어 필터링: %d → %d개 (관련성 기반)",
+            len(domain_terms), len(result),
+        )
+    return result
+
+
 def correct_with_llm(
     segments: List[TranscribedSegment],
     domain_terms: Optional[List[str]] = None,
@@ -294,6 +429,7 @@ def correct_with_llm(
     language: Optional[str] = None,
     progress_callback=None,
     api_key: str = None,
+    correction_log: CorrectionLog = None,
     api_provider: str = None,
 ) -> List[TranscribedSegment]:
     """
@@ -317,8 +453,13 @@ def correct_with_llm(
 
     logger.info("LLM 후교정 시작 (provider: %s, segments: %d)", provider, len(segments))
 
+    # 도메인 용어 관련성 필터링 (과보정 방지)
+    filtered_terms = domain_terms
+    if domain_terms and len(domain_terms) > 50:
+        filtered_terms = _filter_relevant_terms(segments, domain_terms)
+
     system_prompt = _build_system_prompt(
-        domain_terms=domain_terms,
+        domain_terms=filtered_terms,
         speaker_names=speaker_names,
         speaker_titles=speaker_titles,
         meeting_context=meeting_context,
@@ -348,12 +489,28 @@ def correct_with_llm(
             progress_callback("llm_correction", chunk_idx / total_chunks)
 
         try:
-            response_text = call_fn(client, system_prompt, user_text)
+            response_text = _call_with_retry(call_fn, client, system_prompt, user_text)
             corrected_chunk = _parse_llm_response(response_text, chunk_segments)
 
-            # 오버랩 영역 중복 제거: 첫 번째 청크가 아니면 앞쪽 오버랩 부분 제거
-            if chunk_idx > 0 and _OVERLAP > 0:
-                corrected_chunk = corrected_chunk[_OVERLAP:]
+            # 오버랩 영역 중복 제거: 타임스탬프 기반
+            if chunk_idx > 0 and _OVERLAP > 0 and all_corrected:
+                # 이전 청크의 마지막 세그먼트 종료 시간 이전의 세그먼트 제거
+                last_end = all_corrected[-1].end
+                corrected_chunk = [s for s in corrected_chunk if s.start >= last_end - 0.01]
+
+            # 교정 이력 기록
+            if correction_log:
+                non_overlap_start = start_idx + (_OVERLAP if chunk_idx > 0 else 0)
+                for cseg in corrected_chunk:
+                    # 타임스탬프로 원본 세그먼트 매칭
+                    for orig_idx in range(start_idx, end_idx):
+                        orig_seg = segments[orig_idx]
+                        if abs(orig_seg.start - cseg.start) < 0.01 and orig_idx >= non_overlap_start:
+                            correction_log.add(
+                                "llm", orig_idx,
+                                orig_seg.text, cseg.text,
+                            )
+                            break
 
             all_corrected.extend(corrected_chunk)
             logger.info(

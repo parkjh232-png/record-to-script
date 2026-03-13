@@ -6,7 +6,7 @@ import unicodedata
 from collections import Counter
 from typing import Dict, List, Optional, Set
 
-from .config import TranscribedSegment
+from .config import CorrectionLog, TranscribedSegment
 
 logger = logging.getLogger(__name__)
 
@@ -100,8 +100,6 @@ def _phonetic_similarity(word_a: str, word_b: str) -> float:
         return 0.0
 
     max_len = max(len(jamo_a), len(jamo_b))
-    if max_len == 0:
-        return 0.0
 
     score = 0.0
     for ja, jb in zip(jamo_a, jamo_b):
@@ -148,13 +146,16 @@ def generate_phonetic_corrections(
             w = w.strip()
             if len(w) < 2:
                 continue
-            word_counter[w] += 1
-            # 조사 분리 후 어근도 카운트
+            # 조사 분리: 어근 형태로 카운트 (원형은 중복 카운트하지 않음)
             m = _JOSA_RE.match(w)
             if m:
                 stem = m.group(1)
                 if len(stem) >= 2 and stem != w:
                     word_counter[stem] += 1
+                else:
+                    word_counter[w] += 1
+            else:
+                word_counter[w] += 1
 
     corrections = {}
 
@@ -208,7 +209,7 @@ _COMMON_CORRECTIONS = {
     r"거든여": "거든요",
     r"했구여": "했구요",
     r"인거져": "인거죠",
-    r"그쵸": "그쵸",
+    r"그쵸": "그죠",
     # 숫자+단위 오인식
     r"(\d+)\s*억\s*원더": r"\1억 언더",
 }
@@ -226,10 +227,8 @@ _MEDICAL_CORRECTIONS = {
     r"배란\s*유도": "배란유도",
     r"냉동\s*배아": "냉동배아",
     r"착상\s*전\s*유전": "착상전 유전",
-    r"나팔관": "나팔관",
     r"자궁\s*내막": "자궁내막",
     r"호르몬\s*주사": "호르몬 주사",
-    r"AMH": "AMH",
     r"에이엠에이치": "AMH",
     r"아이비에프": "IVF",
     r"아이 비 에프": "IVF",
@@ -292,6 +291,7 @@ def build_correction_map(
 def apply_corrections(
     segments: List[TranscribedSegment],
     correction_map: Dict[str, str],
+    correction_log: CorrectionLog = None,
 ) -> List[TranscribedSegment]:
     """
     전사 결과에 교정 규칙을 적용한다.
@@ -312,12 +312,15 @@ def apply_corrections(
         try:
             compiled_rules.append((re.compile(pattern), replacement))
         except re.error as e:
-            logger.warning("잘못된 교정 패턴 무시: '%s' -> %s", pattern, e)
+            logger.warning(
+                "잘못된 교정 패턴 무시 (교정 '%s'→'%s' 미적용): %s",
+                pattern, replacement, e,
+            )
 
     total_corrections = 0
     corrected_segments = []
 
-    for seg in segments:
+    for i, seg in enumerate(segments):
         new_text = seg.text
         seg_corrections = 0
 
@@ -327,6 +330,8 @@ def apply_corrections(
 
         if seg_corrections > 0:
             total_corrections += seg_corrections
+            if correction_log:
+                correction_log.add("rule", i, seg.text, new_text)
             logger.debug(
                 "교정 적용 (%d건): '%s' → '%s'",
                 seg_corrections, seg.text[:50], new_text[:50],
@@ -347,41 +352,90 @@ def apply_corrections(
     return corrected_segments
 
 
+def _count_tokens(text: str, tokenizer) -> int:
+    """Whisper 토크나이저로 정확한 토큰 수를 반환한다."""
+    try:
+        encoded = tokenizer.encode(text)
+        return len(encoded.ids)
+    except Exception as e:
+        # fallback: 한국어 ~1.0 토큰/글자, 영어/숫자 ~0.4 토큰/글자
+        logger.debug("토크나이저 사용 불가, 문자 기반 추정 사용: %s", e)
+        korean_count = sum(1 for c in text if '\uAC00' <= c <= '\uD7A3')
+        other_count = len(text) - korean_count
+        return int(korean_count * 1.0 + other_count * 0.4)
+
+
 def build_enhanced_prompt(
     base_prompt: Optional[str] = None,
     domain_terms: Optional[List[str]] = None,
     language: Optional[str] = None,
     meeting_context: Optional[str] = None,
+    max_tokens: int = 200,
+    tokenizer=None,
 ) -> Optional[str]:
     """
     도메인 용어를 포함한 향상된 initial_prompt를 구축한다.
 
     Whisper의 initial_prompt는 이전 발화 맥락처럼 작동하므로,
     도메인 용어를 자연스러운 문장 형태로 포함시켜야 효과적이다.
+
+    max_tokens: Whisper 디코더의 최대 위치 인코딩은 448이며,
+    생성 여유를 남기기 위해 프롬프트는 200토큰 이내로 제한한다.
+    tokenizer: faster-whisper의 hf_tokenizer (정확한 토큰 수 카운팅용)
     """
-    parts = []
+    base_parts = []
 
     # 한국어 맥락 기본 프레임 - Whisper에 한국어 문맥을 강하게 제공
     if language == "ko" or language is None:
-        parts.append("이것은 한국어 회의 녹취록입니다. 참석자들이 업무에 대해 논의합니다.")
+        base_parts.append("이것은 한국어 회의 녹취록입니다. 참석자들이 업무에 대해 논의합니다.")
 
     # 회의 맥락 (Whisper에 주제 힌트 제공)
     if meeting_context:
-        parts.append(meeting_context)
+        base_parts.append(meeting_context)
 
     # 사용자가 직접 지정한 프롬프트
     if base_prompt:
-        parts.append(base_prompt)
+        base_parts.append(base_prompt)
 
-    # 도메인 용어를 자연스러운 문장으로 포함 (Whisper가 문맥으로 인식)
-    if domain_terms:
-        terms_str = ", ".join(domain_terms)
-        parts.append(f"주요 용어와 고유명사: {terms_str}.")
-        # 용어를 포함한 예시 문장 추가 (Whisper의 conditional generation 활용)
-        if len(domain_terms) >= 2:
-            parts.append(f"{domain_terms[0]}에 대해서 {domain_terms[1]} 관련 논의를 진행합니다.")
+    # 도메인 용어 — 토큰 한도 내에서 최대한 포함
+    terms_to_use = list(domain_terms) if domain_terms else []
 
-    if not parts:
+    def _build_prompt(terms):
+        parts = list(base_parts)
+        if terms:
+            parts.append(f"주요 용어와 고유명사: {', '.join(terms)}.")
+            if len(terms) >= 2:
+                parts.append(f"{terms[0]}에 대해서 {terms[1]} 관련 논의를 진행합니다.")
+        return " ".join(parts) if parts else None
+
+    prompt = _build_prompt(terms_to_use)
+    if not prompt:
         return None
 
-    return " ".join(parts)
+    # 토큰 수 제한 — 초과 시 도메인 용어를 뒤에서부터 제거
+    def _token_count(text):
+        if tokenizer:
+            return _count_tokens(text, tokenizer)
+        return int(len(text) * 0.7)  # fallback 추정
+
+    token_count = _token_count(prompt)
+    if token_count > max_tokens and terms_to_use:
+        logger.warning(
+            "Initial prompt 토큰 초과 (%d > %d), 도메인 용어 축소 중...",
+            token_count, max_tokens,
+        )
+        # 도메인 용어를 뒤에서부터 하나씩 제거
+        while terms_to_use and _token_count(_build_prompt(terms_to_use)) > max_tokens:
+            terms_to_use.pop()
+        prompt = _build_prompt(terms_to_use)
+        if not prompt:
+            prompt = " ".join(base_parts)
+        logger.info("축소 후 도메인 용어 %d개 유지, 토큰 수: %d", len(terms_to_use), _token_count(prompt))
+
+    # 도메인 용어 전부 제거해도 초과하면 글자 단위 truncation (최후 수단)
+    if _token_count(prompt) > max_tokens:
+        max_chars = max_tokens * 3 // 2  # 보수적: 1.5자/토큰
+        logger.warning("기본 프롬프트도 토큰 초과, %d자로 잘라냅니다.", max_chars)
+        prompt = prompt[:max_chars]
+
+    return prompt

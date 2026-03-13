@@ -39,13 +39,15 @@ class Diarizer:
         token = _resolve_hf_token(hf_token)
         logger.info("pyannote 화자분리 모델 로드 중...")
 
-        # pyannote 3.x/4.x 호환
-        try:
+        # pyannote 3.x/4.x 호환: from_pretrained 시그니처 검사
+        import inspect
+        sig = inspect.signature(Pipeline.from_pretrained)
+        if "use_auth_token" in sig.parameters:
             self.pipeline = Pipeline.from_pretrained(
                 "pyannote/speaker-diarization-3.1",
                 use_auth_token=token,
             )
-        except TypeError:
+        else:
             self.pipeline = Pipeline.from_pretrained(
                 "pyannote/speaker-diarization-3.1",
                 token=token,
@@ -110,9 +112,12 @@ class Diarizer:
 
                 class _Hook(ProgressHook):
                     def __call__(self, step_name, step_artifact, file=None, total=None, completed=None):
-                        if total and completed:
-                            pct = completed / total
-                            progress_callback(f"diarization: {step_name}", pct)
+                        try:
+                            if total and completed:
+                                pct = completed / total
+                                progress_callback(f"diarization: {step_name}", pct)
+                        except Exception as exc:
+                            logger.debug("Progress callback 오류 (무시): %s", exc)
                         return super().__call__(step_name, step_artifact, file, total, completed)
 
                 hook = _Hook()
